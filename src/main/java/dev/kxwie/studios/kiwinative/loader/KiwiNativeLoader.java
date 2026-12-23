@@ -1,0 +1,371 @@
+package dev.kxwie.studios.kiwinative.loader;
+
+import java.io.DataInputStream;
+import java.io.File;
+import java.io.FileOutputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.lang.management.ManagementFactory;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
+import java.util.Locale;
+
+public final class KiwiNativeLoader extends InputStream {
+    private static final String LAYOUT_RESOURCE = "/dev/kxwie/studios/kiwinative/lib/layout.txt";
+    private static final String PAYLOAD_RESOURCE = "/dev/kxwie/studios/kiwinative/lib/payload.lzma2";
+    private static final String CONFIG_RESOURCE = "/dev/kxwie/studios/kiwinative/lib/flags.txt";
+
+    private DataInputStream in;
+    private LzDictionary lz;
+    private ByteBufferRangeSource rc;
+    private LzmaDecoder lzma;
+    private int uncompressedSize = 0;
+    private boolean isLZMAChunk = false;
+    private boolean needDictReset = true;
+    private boolean needProps = true;
+    private boolean endReached = false;
+    private IOException exception = null;
+    private final byte[] tempBuf = new byte[1];
+
+    public KiwiNativeLoader(InputStream in) {
+        this(in, 0x1000000, null);
+    }
+
+    public KiwiNativeLoader(InputStream in, int dictSize, byte[] presetDict) {
+        if (in == null) {
+            throw new NullPointerException();
+        }
+        if (dictSize < 4096 || dictSize > 0x7FFFFFF0) {
+            throw new IllegalArgumentException();
+        }
+        this.in = new DataInputStream(in);
+        this.rc = new ByteBufferRangeSource();
+        this.lz = new LzDictionary((dictSize + 15) & 0xFFFFFFF0, presetDict);
+        if (presetDict != null && presetDict.length > 0) {
+            this.needDictReset = false;
+        }
+    }
+
+    @Override
+    public int read() throws IOException {
+        if (this.read(this.tempBuf, 0, 1) == -1) {
+            return -1;
+        }
+        return this.tempBuf[0] & 0xFF;
+    }
+
+    @Override
+    public int read(byte[] buf, int off, int len) throws IOException {
+        if (off < 0 || len < 0 || off + len < 0 || off + len > buf.length) {
+            throw new IndexOutOfBoundsException();
+        }
+        if (len == 0) {
+            return 0;
+        }
+        if (this.in == null) {
+            throw new IOException();
+        }
+        if (this.exception != null) {
+            throw this.exception;
+        }
+        if (this.endReached) {
+            return -1;
+        }
+        try {
+            int size = 0;
+            while (len > 0) {
+                if (this.uncompressedSize == 0) {
+                    this.decodeChunkHeader();
+                    if (this.endReached) {
+                        return size == 0 ? -1 : size;
+                    }
+                }
+                int copySizeMax = Math.min(this.uncompressedSize, len);
+                if (!this.isLZMAChunk) {
+                    int n = Math.min(this.lz.size - this.lz.pos, copySizeMax);
+                    this.in.readFully(this.lz.buf, this.lz.pos, n);
+                    this.lz.pos += n;
+                    if (this.lz.full < this.lz.pos) {
+                        this.lz.full = this.lz.pos;
+                    }
+                } else {
+                    if (this.lz.size - this.lz.pos <= copySizeMax) {
+                        this.lz.limit = this.lz.size;
+                    } else {
+                        this.lz.limit = this.lz.pos + copySizeMax;
+                    }
+                    this.lzma.decode();
+                }
+                int copied = this.lz.pos - this.lz.start;
+                if (this.lz.pos == this.lz.size) {
+                    this.lz.pos = 0;
+                }
+                System.arraycopy(this.lz.buf, this.lz.start, buf, off, copied);
+                this.lz.start = this.lz.pos;
+                off += copied;
+                len -= copied;
+                size += copied;
+                this.uncompressedSize -= copied;
+                if (this.uncompressedSize == 0) {
+                    if (this.rc.pos != this.rc.buf.length || this.rc.code != 0 || this.lz.pendingLen > 0) {
+                        throw new IOException();
+                    }
+                }
+            }
+            return size;
+        } catch (IOException e) {
+            this.exception = e;
+            throw e;
+        }
+    }
+
+    private void decodeChunkHeader() throws IOException {
+        int control = this.in.readUnsignedByte();
+        if (control == 0) {
+            this.endReached = true;
+            this.releaseResources();
+            return;
+        }
+        if (control >= 224 || control == 1) {
+            this.needProps = true;
+            this.needDictReset = false;
+            this.lz.start = 0;
+            this.lz.pos = 0;
+            this.lz.full = 0;
+            this.lz.limit = 0;
+            this.lz.buf[this.lz.size - 1] = 0;
+        } else if (this.needDictReset) {
+            throw new IOException();
+        }
+        if (control >= 128) {
+            this.isLZMAChunk = true;
+            this.uncompressedSize = (control & 0x1F) << 16;
+            this.uncompressedSize += this.in.readUnsignedShort() + 1;
+            int compressedSize = this.in.readUnsignedShort() + 1;
+            if (control >= 192) {
+                this.needProps = false;
+                this.decodeProps();
+            } else {
+                if (this.needProps) {
+                    throw new IOException();
+                }
+                if (control >= 160) {
+                    this.lzma.reset();
+                }
+            }
+            if (compressedSize < 5) {
+                throw new IOException();
+            }
+            if (this.in.readUnsignedByte() != 0) {
+                throw new IOException();
+            }
+            this.rc.code = this.in.readInt();
+            this.rc.range = -1;
+            int remaining = compressedSize - 5;
+            this.rc.pos = this.rc.buf.length - remaining;
+            this.in.readFully(this.rc.buf, this.rc.pos, remaining);
+        } else {
+            if (control > 2) {
+                throw new IOException();
+            }
+            this.isLZMAChunk = false;
+            this.uncompressedSize = this.in.readUnsignedShort() + 1;
+        }
+    }
+
+    private void decodeProps() throws IOException {
+        int props = this.in.readUnsignedByte();
+        if (props > 224) {
+            throw new IOException();
+        }
+        int pb = props / 45;
+        props -= pb * 9 * 5;
+        int lp = props / 9;
+        int lc = props - lp * 9;
+        if (lc + lp > 4) {
+            throw new IOException();
+        }
+        this.lzma = new LzmaDecoder(this.lz, this.rc, lc, lp, pb);
+    }
+
+    @Override
+    public int available() throws IOException {
+        if (this.in == null) {
+            throw new IOException("closed");
+        }
+        if (this.exception != null) {
+            throw this.exception;
+        }
+        return this.isLZMAChunk ? this.uncompressedSize : Math.min(this.uncompressedSize, this.in.available());
+    }
+
+    private void releaseResources() {
+        this.lz = null;
+        this.rc = null;
+    }
+
+    @Override
+    public void close() throws IOException {
+        if (this.in != null) {
+            this.releaseResources();
+            try {
+                this.in.close();
+            } finally {
+                this.in = null;
+            }
+        }
+    }
+
+    public static void init() {
+    }
+
+    private static String platformKey(String os, String arch) {
+        boolean x86 = arch.equals("x86_64") || arch.equals("amd64") || arch.equals("x64");
+        boolean arm = arch.equals("aarch64") || arch.equals("arm64");
+        if (os.contains("win") && x86) return "WINDOWS_X86_64";
+        if (os.contains("win") && arm) return "WINDOWS_AARCH64";
+        if ((os.contains("mac") || os.contains("darwin")) && x86) return "MACOS_X86_64";
+        if ((os.contains("mac") || os.contains("darwin")) && arm) return "MACOS_AARCH64";
+        if (os.contains("lin") && x86) return "LINUX_X86_64";
+        if (os.contains("lin") && arm) return "LINUX_AARCH64";
+        return null;
+    }
+
+    private static String extensionFor(String platform) {
+        if (platform.startsWith("WINDOWS_")) return ".dll";
+        if (platform.startsWith("MACOS_")) return ".dylib";
+        return ".so";
+    }
+
+    private static boolean hasDebugAgent() {
+        for (String arg : ManagementFactory.getRuntimeMXBean().getInputArguments()) {
+            String lower = arg.toLowerCase(Locale.ROOT);
+            if (lower.startsWith("-javaagent")
+                    || lower.startsWith("-agentlib:jdwp")
+                    || lower.startsWith("-xrunjdwp")
+                    || lower.equals("-xdebug")) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static String readResourceText(String path) {
+        try (InputStream in = KiwiNativeLoader.class.getResourceAsStream(path)) {
+            if (in == null) return null;
+            return new String(in.readAllBytes(), StandardCharsets.UTF_8);
+        } catch (IOException e) {
+            return null;
+        }
+    }
+
+    private static String toHex(byte[] digest) {
+        char[] lut = "0123456789abcdef".toCharArray();
+        char[] out = new char[digest.length * 2];
+        for (int i = 0; i < digest.length; i++) {
+            int b = digest[i] & 0xFF;
+            out[i * 2] = lut[b >>> 4];
+            out[i * 2 + 1] = lut[b & 0x0F];
+        }
+        return new String(out);
+    }
+
+    static {
+        String flags = readResourceText(CONFIG_RESOURCE);
+        boolean antiDebug = flags == null || flags.contains("antiDebug=true");
+        boolean verifyIntegrity = flags == null || flags.contains("nativeIntegrity=true");
+
+        if (antiDebug && hasDebugAgent()) {
+            throw new UnsatisfiedLinkError("Native runtime blocked by debugger/agent policy");
+        }
+
+        String os = System.getProperty("os.name", "").toLowerCase(Locale.ROOT);
+        String arch = System.getProperty("os.arch", "").toLowerCase(Locale.ROOT);
+        String platform = platformKey(os, arch);
+        if (platform == null) {
+            throw new UnsatisfiedLinkError("Unsupported platform: " + os + " / " + arch);
+        }
+
+        String layoutText = readResourceText(LAYOUT_RESOURCE);
+        if (layoutText == null) {
+            throw new UnsatisfiedLinkError("Missing native layout descriptor");
+        }
+
+        long start = -1L;
+        long end = -1L;
+        String expectedSha256 = null;
+        for (String line : layoutText.split("\\R")) {
+            String[] parts = line.trim().split("\\s+");
+            if (parts.length >= 3 && parts[0].equals(platform)) {
+                start = Long.parseLong(parts[1]);
+                end = Long.parseLong(parts[2]);
+                if (parts.length >= 4) {
+                    expectedSha256 = parts[3];
+                }
+                break;
+            }
+        }
+
+        if (start < 0L || end <= start) {
+            throw new UnsatisfiedLinkError("No native binary bundled for platform: " + platform);
+        }
+
+        InputStream resourceStream = KiwiNativeLoader.class.getResourceAsStream(PAYLOAD_RESOURCE);
+        if (resourceStream == null) {
+            throw new UnsatisfiedLinkError("Missing native payload archive");
+        }
+
+        File file;
+        try {
+            file = File.createTempFile("kiwi-native-", extensionFor(platform));
+            file.deleteOnExit();
+        } catch (IOException e) {
+            throw new UnsatisfiedLinkError("Failed to create temp native library: " + e.getMessage());
+        }
+
+        MessageDigest sha256;
+        try {
+            sha256 = verifyIntegrity ? MessageDigest.getInstance("SHA-256") : null;
+        } catch (NoSuchAlgorithmException e) {
+            throw new UnsatisfiedLinkError("SHA-256 unavailable");
+        }
+
+        byte[] buffer = new byte[4096];
+        try (KiwiNativeLoader decoder = new KiwiNativeLoader(resourceStream);
+             FileOutputStream out = new FileOutputStream(file)) {
+            long pos = 0L;
+            while (pos < start) {
+                long skipped = decoder.skip(start - pos);
+                if (skipped <= 0L) {
+                    throw new IOException("Truncated native payload stream at offset " + pos);
+                }
+                pos += skipped;
+            }
+            while (pos < end) {
+                int n = decoder.read(buffer, 0, (int) Math.min(buffer.length, end - pos));
+                if (n < 0) {
+                    throw new IOException("Unexpected EOF while extracting native library");
+                }
+                out.write(buffer, 0, n);
+                if (sha256 != null) {
+                    sha256.update(buffer, 0, n);
+                }
+                pos += n;
+            }
+        } catch (IOException e) {
+            file.delete();
+            throw new UnsatisfiedLinkError("Failed to extract native library: " + e.getMessage());
+        }
+
+        if (sha256 != null && expectedSha256 != null && !expectedSha256.isEmpty()) {
+            String actual = toHex(sha256.digest());
+            if (!expectedSha256.equalsIgnoreCase(actual)) {
+                file.delete();
+                throw new UnsatisfiedLinkError("Native library SHA-256 integrity check failed");
+            }
+        }
+
+        System.load(file.getAbsolutePath());
+    }
+}

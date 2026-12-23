@@ -1,0 +1,639 @@
+package dev.kxwie.studios.kiwinative;
+
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+import dev.kxwie.studios.kiwinative.pipeline.Config;
+import dev.kxwie.studios.kiwinative.pipeline.MethodMatcher;
+import dev.kxwie.studios.kiwinative.pipeline.NativeCompiler;
+import dev.kxwie.studios.kiwinative.pipeline.Options;
+import dev.kxwie.studios.kiwinative.pipeline.Rewriter;
+import dev.kxwie.studios.kiwinative.translate.CType;
+import dev.kxwie.studios.kiwinative.translate.NativeMethodTranslator;
+import dev.kxwie.studios.kiwinative.translate.StackFlow;
+import dev.kxwie.studios.kiwinative.util.Platform;
+import java.io.IOException;
+import java.lang.reflect.Method;
+import java.net.URL;
+import java.net.URLClassLoader;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.jar.JarEntry;
+import java.util.jar.JarFile;
+import java.util.jar.JarOutputStream;
+import java.util.zip.ZipEntry;
+import javax.tools.Diagnostic;
+import javax.tools.DiagnosticCollector;
+import javax.tools.JavaCompiler;
+import javax.tools.JavaFileObject;
+import javax.tools.StandardJavaFileManager;
+import javax.tools.ToolProvider;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+import org.objectweb.asm.ClassReader;
+import org.objectweb.asm.Opcodes;
+import org.objectweb.asm.tree.AnnotationNode;
+import org.objectweb.asm.tree.ClassNode;
+import org.objectweb.asm.tree.InsnNode;
+import org.objectweb.asm.tree.LabelNode;
+import org.objectweb.asm.tree.LdcInsnNode;
+import org.objectweb.asm.tree.MethodNode;
+import org.objectweb.asm.tree.TryCatchBlockNode;
+import org.objectweb.asm.tree.TypeInsnNode;
+import org.objectweb.asm.tree.VarInsnNode;
+
+class KiwiNativeTest {
+
+    @Test
+    void parsesXmlConfigurationAndProtectsFrameworkAnnotations() throws Exception {
+        String xml = """
+                <kiwi-native>
+                    <options>
+                        <stringObf>true</stringObf>
+                        <flowObf>false</flowObf>
+                        <nativeIntegrity>true</nativeIntegrity>
+                        <antiDebug>false</antiDebug>
+                        <fastCompile>true</fastCompile>
+                    </options>
+                    <targets>
+                        <target>WINDOWS_X86_64</target>
+                        <target>LINUX_X86_64</target>
+                    </targets>
+                    <include>
+                        <match className="com/example/.*"/>
+                    </include>
+                    <exclude>
+                        <match>
+                            <className>com/example/Excluded</className>
+                        </match>
+                        <match className="com/example/App" methodName="skipMe" methodDesc="()V"/>
+                    </exclude>
+                </kiwi-native>
+                """;
+        Config cfg = Config.parseXml(xml);
+        assertTrue(cfg.options().isStringObfuscationEnabled());
+        assertFalse(cfg.options().isFlowObfuscationEnabled());
+        assertTrue(cfg.options().isNativeIntegrityEnabled());
+        assertFalse(cfg.options().isAntiDebugEnabled());
+        assertTrue(cfg.options().isFastCompileEnabled());
+        assertEquals(List.of(Platform.WINDOWS_X86_64, Platform.LINUX_X86_64), cfg.targets());
+
+        ClassNode app = new ClassNode();
+        app.name = "com/example/App";
+        MethodNode ok = new MethodNode(Opcodes.ACC_PUBLIC, "compute", "(I)I", null, null);
+        MethodNode skipped = new MethodNode(Opcodes.ACC_PUBLIC, "skipMe", "()V", null, null);
+        assertTrue(cfg.isIncluded(app, ok));
+        assertFalse(cfg.isIncluded(app, skipped));
+
+        MethodMatcher arrayDesc = new MethodMatcher("com/example/Outer$Inner", "main", "([Ljava/lang/String;)V");
+        assertTrue(arrayDesc.matches("com/example/Outer$Inner", "main", "([Ljava/lang/String;)V"));
+        assertFalse(arrayDesc.matches("com/example/Outer$Inner", "main", "()V"));
+
+        ClassNode excluded = new ClassNode();
+        excluded.name = "com/example/Excluded";
+        assertFalse(cfg.isIncluded(excluded, ok));
+
+        ClassNode mixin = new ClassNode();
+        mixin.name = "com/example/ClientMixin";
+        mixin.invisibleAnnotations = List.of(new AnnotationNode("Lorg/spongepowered/asm/mixin/Mixin;"));
+        assertFalse(cfg.isIncluded(mixin, ok));
+    }
+
+    @Test
+    void rejectsXxeAndEnforcesIncludeAnnotationIsolation() throws Exception {
+        String xxe = """
+                <!DOCTYPE foo [ <!ENTITY xxe SYSTEM "file:///etc/passwd"> ]>
+                <kiwi-native><includeAnnotation>&xxe;</includeAnnotation></kiwi-native>
+                """;
+        assertThrows(IOException.class, () -> Config.parseXml(xxe));
+
+        String annOnly = """
+                <kiwi-native>
+                    <includeAnnotation>com.example.Protect</includeAnnotation>
+                </kiwi-native>
+                """;
+        Config cfg = Config.parseXml(annOnly);
+        ClassNode cls = new ClassNode();
+        cls.name = "com/example/Service";
+        MethodNode plain = new MethodNode(Opcodes.ACC_PUBLIC, "plain", "()V", null, null);
+        MethodNode annotated = new MethodNode(Opcodes.ACC_PUBLIC, "secret", "()V", null, null);
+        annotated.visibleAnnotations = List.of(new AnnotationNode("Lcom/example/Protect;"));
+        assertFalse(cfg.isIncluded(cls, plain));
+        assertTrue(cfg.isIncluded(cls, annotated));
+    }
+
+    @Test
+    void manglesJniSymbolsAndComputesStackFlowAccurately() {
+        assertEquals("Java_com_example_Foo_1Bar__00024kiwiLoader",
+                CType.loaderSymbol("com/example/Foo_Bar"));
+        assertEquals("Java_com_example_Outer_00024Inner__00024kiwiLoader",
+                CType.loaderSymbol("com/example/Outer$Inner"));
+
+        MethodNode mn = new MethodNode(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC, "calc", "(JI)J", null, null);
+        mn.instructions.add(new VarInsnNode(Opcodes.LLOAD, 0));
+        mn.instructions.add(new InsnNode(Opcodes.DUP2));
+        mn.instructions.add(new InsnNode(Opcodes.LADD));
+        mn.instructions.add(new InsnNode(Opcodes.LRETURN));
+
+        StackFlow.State[] states = StackFlow.analyze(mn);
+        assertEquals(0, states[0].height());
+        assertEquals(1, states[1].height());
+        assertEquals(2, states[1].category(0));
+        assertEquals(2, states[2].height());
+        assertEquals(1, states[3].height());
+    }
+
+    @Test
+    void generatedCEmitsHardenedSemanticsAndObfuscatedStrings() {
+        MethodNode mn = new MethodNode(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC, "check", "(Ljava/lang/Object;I)Z", null, null);
+        LabelNode start = new LabelNode();
+        LabelNode end = new LabelNode();
+        LabelNode handler = new LabelNode();
+        mn.tryCatchBlocks.add(new TryCatchBlockNode(start, end, handler, "java/lang/ArithmeticException"));
+        mn.instructions.add(start);
+        mn.instructions.add(new LdcInsnNode("TOP_SECRET_MARKER_991"));
+        mn.instructions.add(new InsnNode(Opcodes.POP));
+        mn.instructions.add(new VarInsnNode(Opcodes.ILOAD, 1));
+        mn.instructions.add(new InsnNode(Opcodes.ICONST_M1));
+        mn.instructions.add(new InsnNode(Opcodes.IDIV));
+        mn.instructions.add(new InsnNode(Opcodes.POP));
+        mn.instructions.add(end);
+        mn.instructions.add(new VarInsnNode(Opcodes.ALOAD, 0));
+        mn.instructions.add(new TypeInsnNode(Opcodes.INSTANCEOF, "java/lang/String"));
+        mn.instructions.add(new InsnNode(Opcodes.IRETURN));
+        mn.instructions.add(handler);
+        mn.instructions.add(new InsnNode(Opcodes.POP));
+        mn.instructions.add(new InsnNode(Opcodes.ICONST_0));
+        mn.instructions.add(new InsnNode(Opcodes.IRETURN));
+
+        Options opts = new Options();
+        opts.setStringObfuscationEnabled(true);
+        opts.setFlowObfuscationEnabled(true);
+        String c = NativeMethodTranslator.translate("kn_0_0", "app/Check", mn, opts);
+
+        assertFalse(c.contains("TOP_SECRET_MARKER_991"));
+        assertTrue(c.contains("kn_str_dec("));
+        assertTrue(c.contains("INT32_MIN"));
+        assertTrue(c.contains("IsInstanceOf"));
+        assertTrue(c.contains("!= NULL && _c != NULL && (*env)->IsInstanceOf"));
+        assertTrue(c.contains("java/lang/ArithmeticException"));
+    }
+
+    @Test
+    void endToEndNativeCompilationExecutionAndTamperDetection(@TempDir Path tempDir) throws Exception {
+        NativeCompiler compiler = NativeCompiler.detect(null);
+        assertNotNull(compiler, "A local C compiler (zig, clang, gcc, or MSVC) is required for end-to-end native testing");
+
+        Path inputJar = buildFixtureJar(tempDir);
+        Path outputJar = tempDir.resolve("fixture-native.jar");
+
+        Options options = new Options();
+        options.setStringObfuscationEnabled(true);
+        options.setFlowObfuscationEnabled(true);
+        options.setNativeIntegrityEnabled(true);
+        options.setAntiDebugEnabled(true);
+        options.setFastCompileEnabled(true);
+
+        Config config = new Config(
+                options,
+                List.of(Platform.currentHost()),
+                null,
+                null,
+                List.of(new MethodMatcher("fixture/.*", null, null)),
+                List.of(new MethodMatcher("fixture/ExcludedHelper", null, null))
+        );
+
+        Rewriter.RewriteSummary summary = Rewriter.rewrite(inputJar, outputJar, config, compiler);
+        assertTrue(summary.nativizedClasses >= 2, "Expected at least 2 nativized classes");
+        assertTrue(summary.nativizedMethods >= 14, "Expected at least 14 nativized methods, got " + summary.nativizedMethods);
+        assertTrue(summary.rawPayloadBytes > 0);
+        assertTrue(summary.compressedPayloadBytes > 0);
+
+        verifyTransformedJarBytecode(outputJar);
+
+        Map<String, Object> baseline = runFixtureSuite(inputJar);
+        Map<String, Object> nativized = runFixtureSuite(outputJar);
+        assertEquals(baseline.keySet(), nativized.keySet());
+        for (String key : baseline.keySet()) {
+            Object expected = baseline.get(key);
+            Object actual = nativized.get(key);
+            if (expected instanceof boolean[] eb && actual instanceof boolean[] ab) {
+                assertArrayEquals(eb, ab, "Mismatch on " + key);
+            } else if (expected instanceof byte[] eb && actual instanceof byte[] ab) {
+                assertArrayEquals(eb, ab, "Mismatch on " + key);
+            } else if (expected instanceof int[] ei && actual instanceof int[] ai) {
+                assertArrayEquals(ei, ai, "Mismatch on " + key);
+            } else {
+                assertEquals(expected, actual, "Mismatch on " + key);
+            }
+        }
+
+        Path tamperedJar = tamperLayoutDigest(outputJar, tempDir.resolve("fixture-tampered.jar"));
+        Throwable failure = assertThrows(Throwable.class, () -> runFixtureSuite(tamperedJar));
+        Throwable root = failure;
+        while (root.getCause() != null) {
+            root = root.getCause();
+        }
+        assertTrue(root instanceof UnsatisfiedLinkError, "Expected UnsatisfiedLinkError, got: " + root);
+        String msg = root.getMessage();
+        assertNotNull(msg);
+        assertTrue(msg.toLowerCase().contains("integrity") || msg.toLowerCase().contains("sha-256"),
+                "Unexpected tamper message: " + msg);
+
+        Path cliXml = tempDir.resolve("cli-config.xml");
+        Files.writeString(cliXml, """
+                <kiwi-native>
+                    <options>
+                        <stringObf>true</stringObf>
+                        <flowObf>true</flowObf>
+                        <nativeIntegrity>true</nativeIntegrity>
+                        <antiDebug>true</antiDebug>
+                        <fastCompile>true</fastCompile>
+                    </options>
+                    <targets>
+                        <target>%s</target>
+                    </targets>
+                    <include>
+                        <match className="fixture/.*"/>
+                    </include>
+                    <exclude>
+                        <match className="fixture/ExcludedHelper"/>
+                    </exclude>
+                </kiwi-native>
+                """.formatted(Platform.currentHost().name()), StandardCharsets.UTF_8);
+        Path cliOut = tempDir.resolve("fixture-cli.jar");
+        assertEquals(0, KiwiNativeMain.run(new String[]{inputJar.toString(), cliOut.toString(), cliXml.toString()}));
+        assertEquals(baseline.get("strings"), runFixtureSuite(cliOut).get("strings"));
+    }
+
+    @Test
+    void cliVersionAndHelpReturnZeroAndBadArgsReturnNonZero() {
+        assertEquals(0, KiwiNativeMain.run(new String[]{"--version"}));
+        assertEquals(0, KiwiNativeMain.run(new String[]{"--help"}));
+        assertEquals(2, KiwiNativeMain.run(new String[]{}));
+        assertEquals(2, KiwiNativeMain.run(new String[]{"--unknown-flag"}));
+    }
+
+    private static void verifyTransformedJarBytecode(Path outputJar) throws IOException {
+        boolean hasPayload = false;
+        boolean hasLayout = false;
+        boolean hasFlags = false;
+        boolean hasLoader = false;
+        boolean fixtureNativeChecked = false;
+        boolean excludedStayedJava = false;
+
+        try (JarFile jar = new JarFile(outputJar.toFile())) {
+            for (JarEntry entry : Collections.list(jar.entries())) {
+                String name = entry.getName();
+                if (Rewriter.PAYLOAD_PATH.equals(name)) {
+                    hasPayload = true;
+                    byte[] payload = jar.getInputStream(entry).readAllBytes();
+                    String ascii = new String(payload, StandardCharsets.ISO_8859_1);
+                    assertFalse(ascii.contains("KIWI_SECRET_TOKEN_7741"), "Plaintext string leaked into payload");
+                } else if (Rewriter.LAYOUT_PATH.equals(name)) {
+                    hasLayout = true;
+                } else if (Rewriter.FLAGS_PATH.equals(name)) {
+                    hasFlags = true;
+                } else if ("dev/kxwie/studios/kiwinative/loader/KiwiNativeLoader.class".equals(name)) {
+                    hasLoader = true;
+                } else if ("fixture/NativeHarness.class".equals(name)) {
+                    ClassNode cn = new ClassNode();
+                    new ClassReader(jar.getInputStream(entry).readAllBytes()).accept(cn, 0);
+                    int nativeMethods = 0;
+                    for (MethodNode mn : cn.methods) {
+                        if ("intEdgeCases".equals(mn.name) || "booleanAndByteArrays".equals(mn.name)) {
+                            assertTrue((mn.access & Opcodes.ACC_NATIVE) != 0, mn.name + " should be native");
+                            assertEquals(0, mn.instructions.size(), mn.name + " should have empty bytecode");
+                            nativeMethods++;
+                        }
+                    }
+                    assertEquals(2, nativeMethods);
+                    fixtureNativeChecked = true;
+                } else if ("fixture/ExcludedHelper.class".equals(name)) {
+                    ClassNode cn = new ClassNode();
+                    new ClassReader(jar.getInputStream(entry).readAllBytes()).accept(cn, 0);
+                    for (MethodNode mn : cn.methods) {
+                        if ("tag".equals(mn.name)) {
+                            assertEquals(0, mn.access & Opcodes.ACC_NATIVE, "ExcludedHelper.tag must stay Java");
+                            assertTrue(mn.instructions.size() > 0);
+                            excludedStayedJava = true;
+                        }
+                    }
+                }
+            }
+        }
+
+        assertTrue(hasPayload, "Missing LZMA2 payload");
+        assertTrue(hasLayout, "Missing layout descriptor");
+        assertTrue(hasFlags, "Missing runtime flags");
+        assertTrue(hasLoader, "Missing embedded KiwiNativeLoader");
+        assertTrue(fixtureNativeChecked, "NativeHarness was not nativized");
+        assertTrue(excludedStayedJava, "ExcludedHelper should not have been nativized");
+    }
+
+    private static Map<String, Object> runFixtureSuite(Path jarPath) throws Exception {
+        URL url = jarPath.toUri().toURL();
+        try (URLClassLoader loader = new URLClassLoader(new URL[]{url}, ClassLoader.getPlatformClassLoader())) {
+            Class<?> harness = Class.forName("fixture.NativeHarness", true, loader);
+            Method runAll = harness.getMethod("runAll");
+            @SuppressWarnings("unchecked")
+            Map<String, Object> results = (Map<String, Object>) runAll.invoke(null);
+            return results;
+        }
+    }
+
+    private static Path tamperLayoutDigest(Path sourceJar, Path targetJar) throws IOException {
+        try (JarFile in = new JarFile(sourceJar.toFile());
+             JarOutputStream out = new JarOutputStream(Files.newOutputStream(targetJar))) {
+            for (JarEntry entry : Collections.list(in.entries())) {
+                if (entry.isDirectory()) {
+                    continue;
+                }
+                byte[] data = in.getInputStream(entry).readAllBytes();
+                if (Rewriter.LAYOUT_PATH.equals(entry.getName())) {
+                    String text = new String(data, StandardCharsets.UTF_8);
+                    StringBuilder tampered = new StringBuilder();
+                    for (String line : text.split("\\R")) {
+                        if (line.isBlank()) {
+                            continue;
+                        }
+                        String[] parts = line.trim().split("\\s+");
+                        if (parts.length >= 4) {
+                            parts[3] = "0".repeat(64);
+                            tampered.append(String.join(" ", parts)).append('\n');
+                        } else {
+                            tampered.append(line).append('\n');
+                        }
+                    }
+                    data = tampered.toString().getBytes(StandardCharsets.UTF_8);
+                }
+                out.putNextEntry(new ZipEntry(entry.getName()));
+                out.write(data);
+                out.closeEntry();
+            }
+        }
+        return targetJar;
+    }
+
+    private static Path buildFixtureJar(Path tempDir) throws IOException {
+        Path srcDir = tempDir.resolve("src");
+        Path classesDir = tempDir.resolve("classes");
+        Files.createDirectories(srcDir.resolve("fixture"));
+        Files.createDirectories(classesDir);
+
+        Path modeFile = srcDir.resolve("fixture/Mode.java");
+        Files.writeString(modeFile, """
+                package fixture;
+                public enum Mode {
+                    ALPHA, BETA, GAMMA;
+                    public static int weight(Mode m) {
+                        if (m == ALPHA) return 10;
+                        if (m == BETA) return 20;
+                        return m != GAMMA ? -1 : 30;
+                    }
+                }
+                """, StandardCharsets.UTF_8);
+
+        Path excludedFile = srcDir.resolve("fixture/ExcludedHelper.java");
+        Files.writeString(excludedFile, """
+                package fixture;
+                public final class ExcludedHelper {
+                    public static String tag(int n) {
+                        return "excluded:" + n;
+                    }
+                }
+                """, StandardCharsets.UTF_8);
+
+        Path counterFile = srcDir.resolve("fixture/SyncCounter.java");
+        Files.writeString(counterFile, """
+                package fixture;
+                public final class SyncCounter {
+                    private int value;
+                    private final Object lock = new Object();
+
+                    public SyncCounter(int start) {
+                        this.value = start;
+                    }
+
+                    public synchronized int addSyncMethod(int delta) {
+                        this.value += delta;
+                        return this.value;
+                    }
+
+                    public int addSyncBlock(int delta) {
+                        synchronized (this.lock) {
+                            this.value += delta;
+                            return this.value;
+                        }
+                    }
+                }
+                """, StandardCharsets.UTF_8);
+
+        Path harnessFile = srcDir.resolve("fixture/NativeHarness.java");
+        Files.writeString(harnessFile, """
+                package fixture;
+                import java.util.LinkedHashMap;
+                import java.util.Map;
+
+                public final class NativeHarness {
+                    private static final int STATIC_SEED;
+                    static {
+                        int acc = 1;
+                        for (int i = 1; i <= 5; i++) {
+                            acc *= i;
+                        }
+                        STATIC_SEED = acc;
+                    }
+
+                    public static int intEdgeCases() {
+                        int overflow = Integer.MAX_VALUE + 1;
+                        int divMin = Integer.MIN_VALUE / -1;
+                        int remMin = Integer.MIN_VALUE % -1;
+                        int negMin = -Integer.MIN_VALUE;
+                        int ushr = (-1) >>> 24;
+                        int shr = (-64) >> 2;
+                        return overflow ^ divMin ^ remMin ^ negMin ^ ushr ^ shr ^ STATIC_SEED;
+                    }
+
+                    public static long longEdgeCases() {
+                        long overflow = Long.MAX_VALUE + 1L;
+                        long divMin = Long.MIN_VALUE / -1L;
+                        long remMin = Long.MIN_VALUE % -1L;
+                        long negMin = -Long.MIN_VALUE;
+                        long ushr = (-1L) >>> 56;
+                        return overflow ^ divMin ^ remMin ^ negMin ^ ushr;
+                    }
+
+                    public static int floatDoubleConversions() {
+                        int a = (int) Float.NaN;
+                        int b = (int) Float.POSITIVE_INFINITY;
+                        int c = (int) Float.NEGATIVE_INFINITY;
+                        int d = (int) Double.NaN;
+                        long e = (long) Double.POSITIVE_INFINITY;
+                        long f = (long) Double.NEGATIVE_INFINITY;
+                        float r = 10.5f % 3.0f;
+                        double dr = 10.5 % 3.0;
+                        return a + (b == Integer.MAX_VALUE ? 1 : 0)
+                                + (c == Integer.MIN_VALUE ? 2 : 0)
+                                + d
+                                + (e == Long.MAX_VALUE ? 4 : 0)
+                                + (f == Long.MIN_VALUE ? 8 : 0)
+                                + (r == 1.5f ? 16 : 0)
+                                + (dr == 1.5 ? 32 : 0);
+                    }
+
+                    public static boolean[] booleanAndByteArrays() {
+                        boolean[] flags = new boolean[4];
+                        flags[0] = true;
+                        flags[1] = false;
+                        flags[2] = true;
+                        flags[3] = !flags[0];
+                        byte[] bytes = new byte[]{12, -5, 127, -128};
+                        bytes[1] = (byte) (bytes[0] + bytes[1]);
+                        return new boolean[]{
+                            flags[0], flags[1], flags[2], flags[3],
+                            bytes[1] == 7, bytes[3] == -128
+                        };
+                    }
+
+                    public static String stringsAndUnicode() {
+                        String secret = "KIWI_SECRET_TOKEN_7741";
+                        String empty = "";
+                        String unicode = "Salzburg-\\u00D6sterreich-\\u2605";
+                        StringBuilder sb = new StringBuilder();
+                        sb.append(secret.length()).append(':').append(empty.length()).append(':').append(unicode);
+                        return sb.toString();
+                    }
+
+                    public static int instanceOfAndCast(Object o) {
+                        int score = 0;
+                        if (o instanceof String) {
+                            score += 1;
+                            String s = (String) o;
+                            score += s.length();
+                        }
+                        if (null instanceof String) {
+                            score += 100;
+                        }
+                        try {
+                            Integer bad = (Integer) o;
+                            score += bad == null ? 2 : 1000;
+                        } catch (ClassCastException expected) {
+                            score += 10;
+                        }
+                        return score;
+                    }
+
+                    public static int multiCatchDispatch(int mode) {
+                        int code = 0;
+                        try {
+                            if (mode == 0) {
+                                int z = 0;
+                                code = 10 / z;
+                            } else if (mode == 1) {
+                                throw new IllegalArgumentException("bad");
+                            } else if (mode == 2) {
+                                RuntimeException n = null;
+                                throw n;
+                            } else {
+                                code = 42;
+                            }
+                        } catch (ArithmeticException e) {
+                            code = 101;
+                        } catch (IllegalArgumentException e) {
+                            code = 202;
+                        } catch (NullPointerException e) {
+                            code = 303;
+                        } finally {
+                            code += 1;
+                        }
+                        return code;
+                    }
+
+                    public static int switchAndRecursion(int n) {
+                        int base;
+                        switch (n) {
+                            case 0: base = 1; break;
+                            case 1: base = 2; break;
+                            case 2: base = 4; break;
+                            case 100: base = 99; break;
+                            default: base = n + switchAndRecursion(n - 1); break;
+                        }
+                        return base;
+                    }
+
+                    public static int enumIdentityAndObjects() {
+                        SyncCounter c = new SyncCounter(5);
+                        int v1 = c.addSyncMethod(7);
+                        int v2 = c.addSyncBlock(8);
+                        return Mode.weight(Mode.ALPHA) + Mode.weight(Mode.BETA) + Mode.weight(Mode.GAMMA) + v1 + v2;
+                    }
+
+                    public static String classLiteralAndExcluded() {
+                        return int.class.getName() + "|" + String[].class.getName() + "|" + ExcludedHelper.tag(7);
+                    }
+
+                    public static Map<String, Object> runAll() {
+                        Map<String, Object> out = new LinkedHashMap<>();
+                        out.put("intEdge", intEdgeCases());
+                        out.put("longEdge", longEdgeCases());
+                        out.put("fpConv", floatDoubleConversions());
+                        out.put("arrays", booleanAndByteArrays());
+                        out.put("strings", stringsAndUnicode());
+                        out.put("castStr", instanceOfAndCast("hello"));
+                        out.put("castNull", instanceOfAndCast(null));
+                        out.put("catch0", multiCatchDispatch(0));
+                        out.put("catch1", multiCatchDispatch(1));
+                        out.put("catch2", multiCatchDispatch(2));
+                        out.put("catch3", multiCatchDispatch(3));
+                        out.put("switchRec", switchAndRecursion(6) + switchAndRecursion(100));
+                        out.put("enumSync", enumIdentityAndObjects());
+                        out.put("clsExcl", classLiteralAndExcluded());
+                        return out;
+                    }
+                }
+                """, StandardCharsets.UTF_8);
+
+        JavaCompiler javac = ToolProvider.getSystemJavaCompiler();
+        assertNotNull(javac, "JDK compiler unavailable");
+        DiagnosticCollector<JavaFileObject> diagnostics = new DiagnosticCollector<>();
+        List<Path> sources = List.of(modeFile, excludedFile, counterFile, harnessFile);
+        try (StandardJavaFileManager fm = javac.getStandardFileManager(diagnostics, null, StandardCharsets.UTF_8)) {
+            Iterable<? extends JavaFileObject> units = fm.getJavaFileObjectsFromPaths(sources);
+            List<String> opts = List.of("-d", classesDir.toString(), "--release", "17");
+            Boolean ok = javac.getTask(null, fm, diagnostics, opts, null, units).call();
+            if (!Boolean.TRUE.equals(ok)) {
+                StringBuilder errs = new StringBuilder("Fixture javac failed:\n");
+                for (Diagnostic<?> d : diagnostics.getDiagnostics()) {
+                    errs.append(d).append('\n');
+                }
+                throw new IllegalStateException(errs.toString());
+            }
+        }
+
+        Path jarPath = tempDir.resolve("fixture.jar");
+        List<Path> classFiles = new ArrayList<>();
+        try (var stream = Files.walk(classesDir)) {
+            stream.filter(Files::isRegularFile).forEach(classFiles::add);
+        }
+        try (JarOutputStream jar = new JarOutputStream(Files.newOutputStream(jarPath))) {
+            for (Path cls : classFiles) {
+                String rel = classesDir.relativize(cls).toString().replace('\\', '/');
+                jar.putNextEntry(new ZipEntry(rel));
+                jar.write(Files.readAllBytes(cls));
+                jar.closeEntry();
+            }
+        }
+        return jarPath;
+    }
+}

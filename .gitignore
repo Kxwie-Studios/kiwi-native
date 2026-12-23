@@ -1,0 +1,7 @@
+/target/
+*.jar
+*.BACKUP
+*.iml
+.idea/
+.vscode/
+kiwi-native-sources/
