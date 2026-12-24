@@ -1,15 +1,23 @@
-# Kiwi Native
-
-**Java-to-Native (JNI) obfuscator & compiler** for JDK 17+ built on ASM 9.
-
-[![CI](https://img.shields.io/github/actions/workflow/status/Kxwie-Studios/kiwi-native/ci.yml?branch=main&style=flat-square)](https://github.com/Kxwie-Studios/kiwi-native/actions)
-[![Release](https://img.shields.io/github/v/release/Kxwie-Studios/kiwi-native?style=flat-square)](https://github.com/Kxwie-Studios/kiwi-native/releases/latest)
-[![Java 17+](https://img.shields.io/badge/Java-17%2B-informational?style=flat-square)](#requirements)
-[![License: MIT](https://img.shields.io/badge/license-MIT-lightgrey?style=flat-square)](./LICENSE)
-
-Transpiles selected JVM bytecode methods into native C JNI implementations, compiles them into stripped shared libraries (`.dll` / `.so` / `.dylib`) via Zig, MSVC, Clang, or GCC, LZMA2-compresses the native payload into the output JAR, and strips original bytecode bodies from protected classes.
-
-Prebuilt shaded JARs are available on [Releases](https://github.com/Kxwie-Studios/kiwi-native/releases/latest). See [CHANGELOG.md](./CHANGELOG.md) and [SECURITY.md](./SECURITY.md). Pairs with [Kiwi Guard](https://github.com/Kxwie-Studios/kiwi-guard).
+<div align="center">
+  <img src="./logo.svg" width="80" height="80" alt="Kiwi Native logo" />
+  <h1>Kiwi Native</h1>
+  <p><strong>Java-to-Native (JNI) compiler for JDK 17+ built on ASM 9</strong></p>
+  <p>
+    <a href="https://github.com/Kxwie-Studios/kiwi-native/releases/latest"><img src="https://img.shields.io/github/v/release/Kxwie-Studios/kiwi-native?style=flat-square" alt="Release" /></a>
+    <a href="https://github.com/Kxwie-Studios/kiwi-native/actions"><img src="https://img.shields.io/github/actions/workflow/status/Kxwie-Studios/kiwi-native/ci.yml?branch=main&style=flat-square" alt="CI" /></a>
+    <a href="#requirements"><img src="https://img.shields.io/badge/Java-17%2B-informational?style=flat-square" alt="Java 17+" /></a>
+    <a href="./LICENSE"><img src="https://img.shields.io/badge/license-MIT-lightgrey?style=flat-square" alt="License: MIT" /></a>
+  </p>
+  <p>
+    Compiles selected JVM methods into parallel C11 JNI translation units, builds stripped shared libraries via Zig, MSVC, Clang, or GCC, packs the LZMA2 payload into the JAR, and removes the original bytecode. Tested under <code>-Xcheck:jni</code> on JDK 17 and 21.
+  </p>
+  <p>
+    <a href="https://github.com/Kxwie-Studios/kiwi-native/releases/latest">Releases</a> ·
+    <a href="./CHANGELOG.md">Changelog</a> ·
+    <a href="./SECURITY.md">Security</a> ·
+    <a href="https://github.com/Kxwie-Studios/kiwi-guard">Kiwi Guard</a>
+  </p>
+</div>
 
 ## Features
 
