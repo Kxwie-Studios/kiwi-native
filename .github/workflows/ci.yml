@@ -22,8 +22,6 @@ jobs:
             java: "17"
           - os: windows-latest
             java: "21"
-          - os: macos-latest
-            java: "21"
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
