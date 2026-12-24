@@ -199,6 +199,8 @@ class KiwiNativeTest {
         assertTrue(c.contains("kn_cls(env,"));
         assertTrue(c.contains("INT32_MIN"));
         assertTrue(c.contains("switch (_st ^ _sk)"));
+        assertTrue(c.contains("kn_flow_mask"));
+        assertTrue(c.contains("PushLocalFrame"));
         assertTrue(c.contains("!= NULL && _c != NULL && (*env)->IsInstanceOf"));
     }
 
@@ -454,11 +456,26 @@ class KiwiNativeTest {
                 }
                 """, StandardCharsets.UTF_8);
 
+        Path recordFile = srcDir.resolve("fixture/PointRec.java");
+        Files.writeString(recordFile, """
+                package fixture;
+                public record PointRec(int x, int y, String tag) {
+                    public int score() { return x * 10 + y + tag.length(); }
+                }
+                """, StandardCharsets.UTF_8);
+
         Path harnessFile = srcDir.resolve("fixture/NativeHarness.java");
         Files.writeString(harnessFile, """
                 package fixture;
+                import java.util.ArrayList;
                 import java.util.LinkedHashMap;
+                import java.util.List;
                 import java.util.Map;
+                import java.util.concurrent.Callable;
+                import java.util.concurrent.ExecutorService;
+                import java.util.concurrent.Executors;
+                import java.util.concurrent.Future;
+                import java.util.function.IntUnaryOperator;
 
                 public final class NativeHarness {
                     private static final int STATIC_SEED;
@@ -624,7 +641,71 @@ class KiwiNativeTest {
                         return sum + labels[0][1].length() + labels[1][0].length() + negCaught;
                     }
 
-                    public static Map<String, Object> runAll() {
+                    public static int negArrayGuards() {
+                        int hits = 0;
+                        try {
+                            int[] bad = new int[-3];
+                            hits += bad.length;
+                        } catch (NegativeArraySizeException e) {
+                            hits += 10;
+                        }
+                        try {
+                            String[] bad2 = new String[-2];
+                            hits += bad2.length;
+                        } catch (NegativeArraySizeException e) {
+                            hits += 20;
+                        }
+                        return hits;
+                    }
+
+                    public static boolean internedLiterals() {
+                        String a = "KIWI_INTERN_LITERAL_V13";
+                        String b = "KIWI_INTERN_LITERAL_V13";
+                        return a == b && a == ("KIWI_INTERN_" + "LITERAL_V13").intern();
+                    }
+
+                    public static int heavyObjectLoop() {
+                        int sum = 0;
+                        for (int i = 0; i < 600; i++) {
+                            String s = "item-" + i;
+                            sum += s.length();
+                        }
+                        return sum;
+                    }
+
+                    public static String lambdasAndRecords() {
+                        IntUnaryOperator scale = v -> v * 3 + 1;
+                        PointRec p1 = new PointRec(scale.applyAsInt(2), 5, "ok");
+                        PointRec p2 = new PointRec(7, 5, "ok");
+                        return p1.equals(p2) + ":" + (p1.hashCode() == p2.hashCode()) + ":" + p1.score() + ":" + p1.toString();
+                    }
+
+                    public static int concurrentStress() throws Exception {
+                        ExecutorService pool = Executors.newFixedThreadPool(8);
+                        try {
+                            List<Future<Integer>> futs = new ArrayList<>();
+                            for (int t = 0; t < 16; t++) {
+                                final int id = t;
+                                Callable<Integer> task = () -> {
+                                    int acc = 0;
+                                    for (int i = 0; i < 20; i++) {
+                                        acc += stringConcatIndy("t" + id, i, 1L, true, 'Z', 1.5).length();
+                                    }
+                                    return acc;
+                                };
+                                futs.add(pool.submit(task));
+                            }
+                            int total = 0;
+                            for (Future<Integer> f : futs) {
+                                total += f.get();
+                            }
+                            return total;
+                        } finally {
+                            pool.shutdown();
+                        }
+                    }
+
+                    public static Map<String, Object> runAll() throws Exception {
                         Map<String, Object> out = new LinkedHashMap<>();
                         out.put("intEdge", intEdgeCases());
                         out.put("longEdge", longEdgeCases());
@@ -642,6 +723,11 @@ class KiwiNativeTest {
                         out.put("clsExcl", classLiteralAndExcluded());
                         out.put("concat", stringConcatIndy("run", 42, 9999999999L, true, 'K', 2.5));
                         out.put("multiArr", multiDimArrays());
+                        out.put("negArr", negArrayGuards());
+                        out.put("intern", internedLiterals());
+                        out.put("loop600", heavyObjectLoop());
+                        out.put("lambdaRec", lambdasAndRecords());
+                        out.put("concurrent", concurrentStress());
                         return out;
                     }
                 }
@@ -650,7 +736,7 @@ class KiwiNativeTest {
         JavaCompiler javac = ToolProvider.getSystemJavaCompiler();
         assertNotNull(javac, "JDK compiler unavailable");
         DiagnosticCollector<JavaFileObject> diagnostics = new DiagnosticCollector<>();
-        List<Path> sources = List.of(modeFile, excludedFile, counterFile, harnessFile);
+        List<Path> sources = List.of(modeFile, excludedFile, counterFile, recordFile, harnessFile);
         try (StandardJavaFileManager fm = javac.getStandardFileManager(diagnostics, null, StandardCharsets.UTF_8)) {
             Iterable<? extends JavaFileObject> units = fm.getJavaFileObjectsFromPaths(sources);
             List<String> opts = List.of("-d", classesDir.toString(), "--release", "17");

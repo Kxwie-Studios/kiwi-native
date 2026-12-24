@@ -11,8 +11,19 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest]
-        java: ["17", "21"]
+        include:
+          - os: ubuntu-latest
+            java: "17"
+          - os: ubuntu-latest
+            java: "21"
+          - os: ubuntu-latest
+            java: "25"
+          - os: windows-latest
+            java: "17"
+          - os: windows-latest
+            java: "21"
+          - os: macos-latest
+            java: "21"
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4

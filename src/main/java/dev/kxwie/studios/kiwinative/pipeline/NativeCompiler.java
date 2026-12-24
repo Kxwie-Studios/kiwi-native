@@ -10,6 +10,10 @@ import java.nio.file.Paths;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 
 public final class NativeCompiler {
     private static final String PORTABLE_JNI_MD_H = "#ifndef _JAVASOFT_JNI_MD_H_\n"
@@ -121,6 +125,11 @@ public final class NativeCompiler {
 
     public byte[] compile(Path cFile, Path workDir, Platform target, Options options)
             throws IOException, InterruptedException {
+        return compileUnits(List.of(cFile), workDir, target, options);
+    }
+
+    public byte[] compileUnits(List<Path> cFiles, Path workDir, Platform target, Options options)
+            throws IOException, InterruptedException {
         Platform host = Platform.currentHost();
         if (!supportsCrossCompile() && target != host) {
             throw new IllegalStateException(
@@ -134,32 +143,108 @@ public final class NativeCompiler {
             throw new IOException("Could not locate JDK JNI headers (jni.h) under JAVA_HOME or java.home");
         }
 
-        List<String> command;
-        switch (this.kind) {
-            case ZIG:
-                command = buildZigCommand(cFile, outputLib, target, options, includes);
-                break;
-            case MSVC_VCVARS:
-                command = buildMsvcCommand(cFile, outputLib, workDir, options, includes);
-                break;
-            case CLANG:
-            case GCC:
-                command = buildGccClangCommand(cFile, outputLib, target, options, includes);
-                break;
-            default:
-                throw new IllegalStateException("Unsupported compiler kind: " + this.kind);
+        if (this.kind == Kind.MSVC_VCVARS) {
+            List<String> command = buildMsvcCommand(cFiles, outputLib, workDir, options, includes);
+            runCommand(command, workDir, target);
+        } else if (cFiles.size() <= 1) {
+            Path cFile = cFiles.get(0);
+            List<String> command = (this.kind == Kind.ZIG)
+                    ? buildZigCommand(List.of(cFile), outputLib, target, options, includes)
+                    : buildGccClangCommand(List.of(cFile), outputLib, target, options, includes);
+            runCommand(command, workDir, target);
+        } else {
+            Path objDir = workDir.resolve("obj_" + target.name().toLowerCase(Locale.ROOT));
+            Files.createDirectories(objDir);
+            List<Path> objFiles = compileObjectsParallel(cFiles, objDir, workDir, target, options, includes);
+            List<String> linkCmd = (this.kind == Kind.ZIG)
+                    ? buildZigCommand(objFiles, outputLib, target, options, List.of())
+                    : buildGccClangCommand(objFiles, outputLib, target, options, List.of());
+            runCommand(linkCmd, workDir, target);
         }
 
+        if (!Files.isRegularFile(outputLib)) {
+            throw new IOException(this.kind + " produced no output library for " + target);
+        }
+        return Files.readAllBytes(outputLib);
+    }
+
+    private List<Path> compileObjectsParallel(
+            List<Path> cFiles, Path objDir, Path workDir, Platform target, Options options, List<Path> includes
+    ) throws IOException, InterruptedException {
+        int threads = Math.min(cFiles.size(), Math.max(1, Runtime.getRuntime().availableProcessors()));
+        ExecutorService pool = Executors.newFixedThreadPool(threads);
+        try {
+            List<Path> objs = new ArrayList<>(cFiles.size());
+            List<Future<?>> futures = new ArrayList<>(cFiles.size());
+            for (int i = 0; i < cFiles.size(); i++) {
+                Path src = cFiles.get(i);
+                Path obj = objDir.resolve("tu_" + i + ".o");
+                objs.add(obj);
+                List<String> cmd = buildCompileObjCommand(src, obj, target, options, includes);
+                futures.add(pool.submit(() -> {
+                    runCommand(cmd, workDir, target);
+                    return null;
+                }));
+            }
+            for (Future<?> f : futures) {
+                try {
+                    f.get();
+                } catch (ExecutionException e) {
+                    Throwable cause = e.getCause();
+                    if (cause instanceof IOException io) throw io;
+                    if (cause instanceof InterruptedException ie) throw ie;
+                    throw new IOException("Parallel C compilation failed: " + cause, cause);
+                }
+            }
+            return objs;
+        } finally {
+            pool.shutdownNow();
+        }
+    }
+
+    private List<String> buildCompileObjCommand(
+            Path cFile, Path objFile, Platform target, Options options, List<Path> includes
+    ) {
+        boolean win = target == Platform.WINDOWS_X86_64 || target == Platform.WINDOWS_AARCH64;
+        List<String> cmd = new ArrayList<>();
+        cmd.add(this.executable.toString());
+        if (this.kind == Kind.ZIG) {
+            cmd.add("cc");
+        }
+        cmd.add("-std=c11");
+        cmd.add("-c");
+        cmd.add("-fvisibility=hidden");
+        if (this.kind == Kind.ZIG) {
+            cmd.add("-target");
+            cmd.add(target.zigTriple());
+            cmd.add(options.isFastCompileEnabled() ? "-Oz" : "-O2");
+        } else {
+            cmd.add(options.isFastCompileEnabled() ? "-O1" : "-O2");
+        }
+        if (!win) {
+            cmd.add("-fPIC");
+        }
+        for (Path inc : includes) {
+            cmd.add("-I");
+            cmd.add(inc.toString());
+        }
+        cmd.add(cFile.toString());
+        cmd.add("-o");
+        cmd.add(objFile.toString());
+        return cmd;
+    }
+
+    private void runCommand(List<String> command, Path workDir, Platform target)
+            throws IOException, InterruptedException {
         Process process = new ProcessBuilder(command)
                 .directory(workDir.toFile())
                 .redirectErrorStream(true)
                 .start();
         String output = new String(process.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
         int exit = process.waitFor();
-        if (exit != 0 || !Files.isRegularFile(outputLib)) {
+        if (exit != 0) {
             throw new IOException(this.kind + " compilation failed (exit=" + exit + ") for " + target + ":\n" + output);
         }
-        return Files.readAllBytes(outputLib);
     }
 
     private List<Path> prepareIncludes(Path workDir, boolean crossCompile) throws IOException {
@@ -183,7 +268,7 @@ public final class NativeCompiler {
     }
 
     private List<String> buildZigCommand(
-            Path cFile, Path outputLib, Platform target, Options options, List<Path> includes
+            List<Path> inputs, Path outputLib, Platform target, Options options, List<Path> includes
     ) {
         boolean win = target == Platform.WINDOWS_X86_64 || target == Platform.WINDOWS_AARCH64;
         boolean mac = target == Platform.MACOS_X86_64 || target == Platform.MACOS_AARCH64;
@@ -208,7 +293,9 @@ public final class NativeCompiler {
             cmd.add("-I");
             cmd.add(inc.toString());
         }
-        cmd.add(cFile.toString());
+        for (Path in : inputs) {
+            cmd.add(in.toString());
+        }
         if (!win && !mac) {
             cmd.add("-lm");
         }
@@ -218,7 +305,7 @@ public final class NativeCompiler {
     }
 
     private List<String> buildGccClangCommand(
-            Path cFile, Path outputLib, Platform target, Options options, List<Path> includes
+            List<Path> inputs, Path outputLib, Platform target, Options options, List<Path> includes
     ) {
         boolean win = target == Platform.WINDOWS_X86_64 || target == Platform.WINDOWS_AARCH64;
         boolean mac = target == Platform.MACOS_X86_64 || target == Platform.MACOS_AARCH64;
@@ -240,7 +327,9 @@ public final class NativeCompiler {
             cmd.add("-I");
             cmd.add(inc.toString());
         }
-        cmd.add(cFile.toString());
+        for (Path in : inputs) {
+            cmd.add(in.toString());
+        }
         if (!win && !mac) {
             cmd.add("-lm");
         }
@@ -250,17 +339,22 @@ public final class NativeCompiler {
     }
 
     private List<String> buildMsvcCommand(
-            Path cFile, Path outputLib, Path workDir, Options options, List<Path> includes
+            List<Path> cFiles, Path outputLib, Path workDir, Options options, List<Path> includes
     ) throws IOException {
         Path script = workDir.resolve("build_msvc.cmd");
         StringBuilder cl = new StringBuilder();
-        cl.append("cl.exe /nologo /utf-8 /std:c11 /LD /MD ");
+        cl.append("cl.exe /nologo /utf-8 /std:c11 /LD /MT ");
+        if (cFiles.size() > 1) {
+            cl.append("/MP ");
+        }
         cl.append(options.isFastCompileEnabled() ? "/O1 " : "/O2 ");
         cl.append("/W2 ");
         for (Path inc : includes) {
             cl.append("/I\"").append(escapeBatchPath(inc.toString())).append("\" ");
         }
-        cl.append("\"").append(escapeBatchPath(cFile.toString())).append("\" ");
+        for (Path cFile : cFiles) {
+            cl.append("\"").append(escapeBatchPath(cFile.toString())).append("\" ");
+        }
         cl.append("/Fe:\"").append(escapeBatchPath(outputLib.toString())).append("\" ");
         cl.append("/link /OPT:REF /OPT:ICF");
 
@@ -327,28 +421,34 @@ public final class NativeCompiler {
     }
 
     private static Path findMsvcVcvars() {
-        String scriptName = Platform.currentHost() == Platform.WINDOWS_AARCH64 ? "vcvarsarm64.bat" : "vcvars64.bat";
+        boolean isArm64 = Platform.currentHost() == Platform.WINDOWS_AARCH64;
+        String scriptName = isArm64 ? "vcvarsarm64.bat" : "vcvars64.bat";
+        String[] components = isArm64
+                ? new String[]{"Microsoft.VisualStudio.Component.VC.Tools.ARM64", "Microsoft.VisualStudio.Component.VC.Tools.x86.x64"}
+                : new String[]{"Microsoft.VisualStudio.Component.VC.Tools.x86.x64"};
         Path vswhere = Paths.get(
                 System.getenv("ProgramFiles(x86)") != null ? System.getenv("ProgramFiles(x86)") : "C:\\Program Files (x86)",
                 "Microsoft Visual Studio", "Installer", "vswhere.exe"
         );
         if (Files.isRegularFile(vswhere)) {
-            try {
-                Process p = new ProcessBuilder(
-                        vswhere.toString(),
-                        "-latest",
-                        "-products", "*",
-                        "-requires", "Microsoft.VisualStudio.Component.VC.Tools.x86.x64",
-                        "-property", "installationPath"
-                ).redirectErrorStream(true).start();
-                String out = new String(p.getInputStream().readAllBytes(), StandardCharsets.UTF_8).trim();
-                if (p.waitFor() == 0 && !out.isEmpty()) {
-                    Path vcvars = Paths.get(out.split("\\R")[0].trim(), "VC", "Auxiliary", "Build", scriptName);
-                    if (Files.isRegularFile(vcvars)) {
-                        return vcvars.toAbsolutePath().normalize();
+            for (String component : components) {
+                try {
+                    Process p = new ProcessBuilder(
+                            vswhere.toString(),
+                            "-latest",
+                            "-products", "*",
+                            "-requires", component,
+                            "-property", "installationPath"
+                    ).redirectErrorStream(true).start();
+                    String out = new String(p.getInputStream().readAllBytes(), StandardCharsets.UTF_8).trim();
+                    if (p.waitFor() == 0 && !out.isEmpty()) {
+                        Path vcvars = Paths.get(out.split("\\R")[0].trim(), "VC", "Auxiliary", "Build", scriptName);
+                        if (Files.isRegularFile(vcvars)) {
+                            return vcvars.toAbsolutePath().normalize();
+                        }
                     }
+                } catch (Exception ignored) {
                 }
-            } catch (Exception ignored) {
             }
         }
 

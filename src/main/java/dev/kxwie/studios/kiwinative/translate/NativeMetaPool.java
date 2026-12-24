@@ -21,6 +21,8 @@ public final class NativeMetaPool {
     }
 
     private final long masterKey;
+    private final long runtimeXor;
+    private final int flowMask;
     private final SecureRandom rng;
     private final ByteArrayOutputStream encryptedBytes = new ByteArrayOutputStream(4096);
     private final Map<String, Integer> stringIds = new LinkedHashMap<>();
@@ -32,6 +34,20 @@ public final class NativeMetaPool {
     public NativeMetaPool() {
         this.rng = new SecureRandom();
         this.masterKey = this.rng.nextLong() | 1L;
+        this.runtimeXor = this.rng.nextLong() | 1L;
+        int fm;
+        do {
+            fm = this.rng.nextInt();
+        } while (fm == 0);
+        this.flowMask = fm;
+    }
+
+    public long runtimeXor() {
+        return this.runtimeXor;
+    }
+
+    public int flowMask() {
+        return this.flowMask;
     }
 
     public int internString(String value) {
@@ -125,14 +141,57 @@ public final class NativeMetaPool {
     }
 
     public String emitC() {
+        return emitC(true);
+    }
+
+    public String emitC(boolean isStaticLinkage) {
+        String lk = isStaticLinkage ? "static " : "";
         byte[] bytes = this.encryptedBytes.toByteArray();
         int classCount = Math.max(1, this.classSlots.size());
         int methodCount = Math.max(1, this.methodSlots.size());
         int fieldCount = Math.max(1, this.fieldSlots.size());
+        long storedMaster = this.masterKey ^ this.runtimeXor;
 
-        StringBuilder out = new StringBuilder(Math.max(4096, bytes.length * 4 + 2048));
+        StringBuilder out = new StringBuilder(Math.max(6144, bytes.length * 4 + 3072));
+        out.append("#ifdef _MSC_VER\n")
+                .append("#include <intrin.h>\n")
+                .append("static void *kn_ptr_load(void *volatile *slot) {\n")
+                .append("    void *v = *slot; _ReadWriteBarrier(); return v;\n")
+                .append("}\n")
+                .append("static void *kn_ptr_cas(void *volatile *slot, void *expected, void *desired) {\n")
+                .append("    return InterlockedCompareExchangePointer(slot, desired, expected);\n")
+                .append("}\n")
+                .append("static void *kn_ptr_swap(void *volatile *slot, void *desired) {\n")
+                .append("    return InterlockedExchangePointer(slot, desired);\n")
+                .append("}\n")
+                .append("static uint64_t kn_u64_load(volatile uint64_t *slot) {\n")
+                .append("    return (uint64_t)InterlockedCompareExchange64((volatile LONG64 *)slot, 0, 0);\n")
+                .append("}\n")
+                .append("static void kn_u64_store(volatile uint64_t *slot, uint64_t val) {\n")
+                .append("    InterlockedExchange64((volatile LONG64 *)slot, (LONG64)val);\n")
+                .append("}\n")
+                .append("#else\n")
+                .append("static void *kn_ptr_load(void *volatile *slot) {\n")
+                .append("    return __atomic_load_n(slot, __ATOMIC_ACQUIRE);\n")
+                .append("}\n")
+                .append("static void *kn_ptr_cas(void *volatile *slot, void *expected, void *desired) {\n")
+                .append("    void *cur = expected;\n")
+                .append("    __atomic_compare_exchange_n(slot, &cur, desired, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);\n")
+                .append("    return cur;\n")
+                .append("}\n")
+                .append("static void *kn_ptr_swap(void *volatile *slot, void *desired) {\n")
+                .append("    return __atomic_exchange_n(slot, desired, __ATOMIC_ACQ_REL);\n")
+                .append("}\n")
+                .append("static uint64_t kn_u64_load(volatile uint64_t *slot) {\n")
+                .append("    return __atomic_load_n(slot, __ATOMIC_ACQUIRE);\n")
+                .append("}\n")
+                .append("static void kn_u64_store(volatile uint64_t *slot, uint64_t val) {\n")
+                .append("    __atomic_store_n(slot, val, __ATOMIC_RELEASE);\n")
+                .append("}\n")
+                .append("#endif\n\n");
+
         out.append("typedef struct { uint32_t off; uint32_t len; uint64_t nonce; } KnMeta;\n");
-        out.append("static uint64_t kn_sm64(uint64_t x) {\n")
+        out.append(lk).append("uint64_t kn_sm64(uint64_t x) {\n")
                 .append("    x += 0x9E3779B97F4A7C15ULL;\n")
                 .append("    x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ULL;\n")
                 .append("    x = (x ^ (x >> 27)) * 0x94D049BB133111EBULL;\n")
@@ -163,34 +222,41 @@ public final class NativeMetaPool {
         }
         out.append("};\n");
 
-        out.append("static jclass kn_cc[").append(classCount).append("];\n");
-        out.append("static jmethodID kn_mc[").append(methodCount).append("];\n");
-        out.append("static jfieldID kn_fc[").append(fieldCount).append("];\n");
-        out.append("static const uint64_t kn_mk = 0x").append(Long.toHexString(this.masterKey)).append("ULL;\n\n");
+        out.append("#define KN_CC_LEN ").append(classCount).append("u\n");
+        out.append("#define KN_MC_LEN ").append(methodCount).append("u\n");
+        out.append("#define KN_FC_LEN ").append(fieldCount).append("u\n");
+        out.append("static void *volatile kn_cc[KN_CC_LEN];\n");
+        out.append("static void *volatile kn_mc[KN_MC_LEN];\n");
+        out.append("static void *volatile kn_fc[KN_FC_LEN];\n");
+        out.append("static const uint64_t kn_mk_enc = 0x").append(Long.toHexString(storedMaster)).append("ULL;\n");
+        out.append("static volatile uint64_t kn_rt_key = 0ULL;\n");
+        out.append(lk).append("volatile uint32_t kn_flow_mask = 0u;\n\n");
 
-        out.append("static void kn_wipe(void *ptr, size_t n) {\n")
+        out.append(lk).append("void kn_wipe(void *ptr, size_t n) {\n")
                 .append("    volatile uint8_t *p = (volatile uint8_t *)ptr;\n")
                 .append("    for (size_t i = 0; i < n; i++) p[i] = 0;\n")
                 .append("}\n")
-                .append("static char *kn_meta_dec(uint32_t id, char *sbuf, size_t scap, size_t *out_len) {\n")
+                .append(lk).append("char *kn_meta_dec(uint32_t id, char *sbuf, size_t scap, size_t *out_len) {\n")
                 .append("    KnMeta m = kn_mt[id];\n")
+                .append("    uint64_t mk = kn_mk_enc ^ kn_u64_load(&kn_rt_key);\n")
                 .append("    char *dst = (m.len + 1u <= scap) ? sbuf : (char *)malloc((size_t)m.len + 1u);\n")
                 .append("    if (dst == NULL) return NULL;\n")
                 .append("    for (uint32_t i = 0; i < m.len; i++) {\n")
-                .append("        uint8_t k = (uint8_t)(kn_sm64(kn_mk ^ m.nonce ^ ((uint64_t)id << 32) ^ (uint64_t)i) & 0xFFu);\n")
+                .append("        uint8_t k = (uint8_t)(kn_sm64(mk ^ m.nonce ^ ((uint64_t)id << 32) ^ (uint64_t)i) & 0xFFu);\n")
                 .append("        dst[i] = (char)(kn_mp[m.off + i] ^ k);\n")
                 .append("    }\n")
                 .append("    dst[m.len] = '\\0';\n")
                 .append("    if (out_len != NULL) *out_len = (size_t)m.len;\n")
                 .append("    return dst;\n")
                 .append("}\n")
-                .append("static void kn_meta_free(char *p, char *sbuf, size_t len) {\n")
+                .append(lk).append("void kn_meta_free(char *p, char *sbuf, size_t len) {\n")
                 .append("    if (p == NULL) return;\n")
                 .append("    kn_wipe(p, len + 1u);\n")
                 .append("    if (p != sbuf) free(p);\n")
                 .append("}\n")
-                .append("static jclass kn_cls(JNIEnv *env, uint32_t slot, uint32_t name_id) {\n")
-                .append("    if (kn_cc[slot] != NULL) return kn_cc[slot];\n")
+                .append(lk).append("jclass kn_cls(JNIEnv *env, uint32_t slot, uint32_t name_id) {\n")
+                .append("    void *cached = kn_ptr_load(&kn_cc[slot]);\n")
+                .append("    if (cached != NULL) return (jclass)cached;\n")
                 .append("    char sb[256]; size_t n = 0;\n")
                 .append("    char *s = kn_meta_dec(name_id, sb, sizeof(sb), &n);\n")
                 .append("    if (s == NULL) return NULL;\n")
@@ -199,11 +265,17 @@ public final class NativeMetaPool {
                 .append("    if (local == NULL) return NULL;\n")
                 .append("    jclass global = (jclass)(*env)->NewGlobalRef(env, local);\n")
                 .append("    (*env)->DeleteLocalRef(env, local);\n")
-                .append("    if (global != NULL) kn_cc[slot] = global;\n")
+                .append("    if (global == NULL) return NULL;\n")
+                .append("    void *prev = kn_ptr_cas(&kn_cc[slot], NULL, (void *)global);\n")
+                .append("    if (prev != NULL) {\n")
+                .append("        (*env)->DeleteGlobalRef(env, global);\n")
+                .append("        return (jclass)prev;\n")
+                .append("    }\n")
                 .append("    return global;\n")
                 .append("}\n")
-                .append("static jmethodID kn_mid(JNIEnv *env, uint32_t slot, jclass cls, uint32_t name_id, uint32_t desc_id, int is_static) {\n")
-                .append("    if (kn_mc[slot] != NULL) return kn_mc[slot];\n")
+                .append(lk).append("jmethodID kn_mid(JNIEnv *env, uint32_t slot, jclass cls, uint32_t name_id, uint32_t desc_id, int is_static) {\n")
+                .append("    void *cached = kn_ptr_load(&kn_mc[slot]);\n")
+                .append("    if (cached != NULL) return (jmethodID)cached;\n")
                 .append("    if (cls == NULL) return NULL;\n")
                 .append("    char nsb[192], dsb[256]; size_t nl = 0, dl = 0;\n")
                 .append("    char *ns = kn_meta_dec(name_id, nsb, sizeof(nsb), &nl);\n")
@@ -214,11 +286,12 @@ public final class NativeMetaPool {
                 .append("    }\n")
                 .append("    kn_meta_free(ns, nsb, nl);\n")
                 .append("    kn_meta_free(ds, dsb, dl);\n")
-                .append("    if (m != NULL) kn_mc[slot] = m;\n")
+                .append("    if (m != NULL) kn_ptr_cas(&kn_mc[slot], NULL, (void *)m);\n")
                 .append("    return m;\n")
                 .append("}\n")
-                .append("static jfieldID kn_fid(JNIEnv *env, uint32_t slot, jclass cls, uint32_t name_id, uint32_t desc_id, int is_static) {\n")
-                .append("    if (kn_fc[slot] != NULL) return kn_fc[slot];\n")
+                .append(lk).append("jfieldID kn_fid(JNIEnv *env, uint32_t slot, jclass cls, uint32_t name_id, uint32_t desc_id, int is_static) {\n")
+                .append("    void *cached = kn_ptr_load(&kn_fc[slot]);\n")
+                .append("    if (cached != NULL) return (jfieldID)cached;\n")
                 .append("    if (cls == NULL) return NULL;\n")
                 .append("    char nsb[192], dsb[256]; size_t nl = 0, dl = 0;\n")
                 .append("    char *ns = kn_meta_dec(name_id, nsb, sizeof(nsb), &nl);\n")
@@ -229,12 +302,20 @@ public final class NativeMetaPool {
                 .append("    }\n")
                 .append("    kn_meta_free(ns, nsb, nl);\n")
                 .append("    kn_meta_free(ds, dsb, dl);\n")
-                .append("    if (f != NULL) kn_fc[slot] = f;\n")
+                .append("    if (f != NULL) kn_ptr_cas(&kn_fc[slot], NULL, (void *)f);\n")
                 .append("    return f;\n")
                 .append("}\n")
-                .append("static void kn_throw(JNIEnv *env, uint32_t cls_slot, uint32_t cls_name_id, const char *msg) {\n")
+                .append(lk).append("void kn_throw(JNIEnv *env, uint32_t cls_slot, uint32_t cls_name_id, const char *msg) {\n")
                 .append("    jclass c = kn_cls(env, cls_slot, cls_name_id);\n")
                 .append("    if (c != NULL) (*env)->ThrowNew(env, c, msg != NULL ? msg : \"\");\n")
+                .append("}\n")
+                .append("static void kn_meta_unload(JNIEnv *env) {\n")
+                .append("    for (uint32_t i = 0; i < KN_CC_LEN; i++) {\n")
+                .append("        void *p = kn_ptr_swap(&kn_cc[i], NULL);\n")
+                .append("        if (p != NULL && env != NULL) (*env)->DeleteGlobalRef(env, (jobject)p);\n")
+                .append("    }\n")
+                .append("    for (uint32_t i = 0; i < KN_MC_LEN; i++) kn_ptr_swap(&kn_mc[i], NULL);\n")
+                .append("    for (uint32_t i = 0; i < KN_FC_LEN; i++) kn_ptr_swap(&kn_fc[i], NULL);\n")
                 .append("}\n\n");
 
         return out.toString();

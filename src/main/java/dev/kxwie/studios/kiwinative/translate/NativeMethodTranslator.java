@@ -10,6 +10,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Random;
 import java.util.Set;
+import org.objectweb.asm.ConstantDynamic;
 import org.objectweb.asm.Opcodes;
 import org.objectweb.asm.Type;
 import org.objectweb.asm.tree.AbstractInsnNode;
@@ -30,6 +31,12 @@ import org.objectweb.asm.tree.TypeInsnNode;
 import org.objectweb.asm.tree.VarInsnNode;
 
 public final class NativeMethodTranslator {
+    public interface BridgeEmitter {
+        String bridgeInvokeDynamic(InvokeDynamicInsnNode indy);
+
+        String bridgeConstantDynamic(ConstantDynamic condy);
+    }
+
     private static final Set<String> POLYMORPHIC_OWNERS = Set.of(
             "java/lang/invoke/MethodHandle",
             "java/lang/invoke/VarHandle"
@@ -61,6 +68,7 @@ public final class NativeMethodTranslator {
     private final MethodNode method;
     private final Options options;
     private final NativeMetaPool meta;
+    private final BridgeEmitter bridge;
     private final StackFlow.State[] states;
     private final Map<AbstractInsnNode, Integer> indexes = new IdentityHashMap<>();
     private final List<List<HandlerEntry>> handlersByInsn;
@@ -70,18 +78,23 @@ public final class NativeMethodTranslator {
     private final Type[] arguments;
     private final Type result;
     private final boolean isStatic;
+    private final int localCount;
     private boolean flattened;
     private int flatXorKey;
     private Map<Integer, Integer> labelToState;
 
-    private NativeMethodTranslator(String owner, MethodNode method, Options options, NativeMetaPool meta) {
+    private NativeMethodTranslator(
+            String owner, MethodNode method, Options options, NativeMetaPool meta, BridgeEmitter bridge
+    ) {
         this.owner = owner;
         this.method = method;
         this.options = options != null ? options : new Options();
         this.meta = meta != null ? meta : new NativeMetaPool();
+        this.bridge = bridge;
         this.isStatic = (method.access & Opcodes.ACC_STATIC) != 0;
         this.arguments = Type.getArgumentTypes(method.desc);
         this.result = Type.getReturnType(method.desc);
+        this.localCount = Math.max(1, Math.max(this.method.maxLocals, this.initialLocalCount()));
         int size = method.instructions.size();
         this.states = StackFlow.analyze(method);
         this.handlersByInsn = new ArrayList<>(size);
@@ -120,15 +133,13 @@ public final class NativeMethodTranslator {
                     }
                     break;
                 case Opcodes.INVOKEDYNAMIC:
-                    if (!isSupportedStringConcat((InvokeDynamicInsnNode) node)) {
-                        return false;
-                    }
                     break;
                 case Opcodes.LDC: {
                     Object constant = ((LdcInsnNode) node).cst;
                     if (!(constant instanceof Integer || constant instanceof Long
                             || constant instanceof Float || constant instanceof Double
-                            || constant instanceof String || constant instanceof Type)) {
+                            || constant instanceof String || constant instanceof Type
+                            || constant instanceof ConstantDynamic)) {
                         return false;
                     }
                     if (constant instanceof Type && ((Type) constant).getSort() == Type.METHOD) {
@@ -162,13 +173,24 @@ public final class NativeMethodTranslator {
     }
 
     public static String translate(String functionName, String owner, MethodNode method, Options options) {
-        return translate(functionName, owner, method, options, new NativeMetaPool());
+        return translate(functionName, owner, method, options, new NativeMetaPool(), null);
     }
 
     public static String translate(
             String functionName, String owner, MethodNode method, Options options, NativeMetaPool meta
     ) {
-        return new NativeMethodTranslator(owner, method, options, meta).emit(functionName);
+        return translate(functionName, owner, method, options, meta, null);
+    }
+
+    public static String translate(
+            String functionName,
+            String owner,
+            MethodNode method,
+            Options options,
+            NativeMetaPool meta,
+            BridgeEmitter bridge
+    ) {
+        return new NativeMethodTranslator(owner, method, options, meta, bridge).emit(functionName);
     }
 
     private void mapHandlers() {
@@ -205,6 +227,10 @@ public final class NativeMethodTranslator {
             return -1;
         }
         return StackFlow.step(this.method.instructions.get(index), state).height();
+    }
+
+    private String popDefaultReturn() {
+        return "(*env)->PopLocalFrame(env, NULL); " + CType.defaultReturn(this.result.getDescriptor());
     }
 
     private List<FlatBlock> buildFlatBlocks(String functionName) {
@@ -256,37 +282,40 @@ public final class NativeMethodTranslator {
     }
 
     private String emit(String functionName) {
-        int localCount = Math.max(this.method.maxLocals, this.initialLocalCount());
-        if (localCount < 1) {
-            localCount = 1;
-        }
         int stackCount = this.maxStackHeight() + 2;
 
         this.out.append(signature(functionName, this.isStatic, this.method.desc)).append(" {\n");
         this.out.append("    (void)env; ").append(this.isStatic ? "(void)clazz;\n" : "(void)self;\n");
-        this.out.append("    jvalue local[").append(localCount).append("];\n");
-        this.out.append("    jvalue stack[").append(stackCount).append("];\n");
-        this.out.append("    memset(local, 0, sizeof(local));\n");
-        this.out.append("    memset(stack, 0, sizeof(stack));\n");
-        this.out.append("    if ((*env)->EnsureLocalCapacity(env, 128) < 0) { ")
+        this.out.append("    if ((*env)->PushLocalFrame(env, 128) < 0) { ")
                 .append(CType.defaultReturn(this.result.getDescriptor())).append(" }\n");
+        this.out.append("    jvalue local[").append(this.localCount).append("];\n");
+        this.out.append("    uint8_t _lref[").append(this.localCount).append("];\n");
+        this.out.append("    jvalue stack[").append(stackCount).append("];\n");
+        this.out.append("    uint32_t _kn_allocs = 0u; (void)_kn_allocs;\n");
+        this.out.append("    memset(local, 0, sizeof(local));\n");
+        this.out.append("    memset(_lref, 0, sizeof(_lref));\n");
+        this.out.append("    memset(stack, 0, sizeof(stack));\n");
 
         if (this.options.isFlowObfuscationEnabled()) {
             long u = this.meta.nextInt() & 0xFFFFFFFFL;
-            this.out.append("    { volatile uint32_t _k = ").append(u).append("u; ")
+            this.out.append("    { volatile uint32_t _k = ").append(u).append("u ^ kn_flow_mask; ")
                     .append("if ((((_k * (_k + 1u)) & 1u) != 0u) || ((((_k | 1u) * (_k | 1u)) & 7u) != 1u)) { ")
-                    .append(CType.defaultReturn(this.result.getDescriptor())).append(" } }\n");
+                    .append(popDefaultReturn()).append(" } }\n");
         }
 
         int local = 0;
         if (!this.isStatic) {
-            this.out.append("    local[0].l = self;\n");
+            this.out.append("    local[0].l = self; _lref[0] = 1;\n");
             local = 1;
         }
         for (int index = 0; index < this.arguments.length; index++) {
             String descriptor = this.arguments[index].getDescriptor();
             this.out.append("    local[").append(local).append("].").append(CType.slot(descriptor))
-                    .append(" = arg").append(index).append(";\n");
+                    .append(" = arg").append(index).append(";");
+            if (StackFlow.kind(descriptor) == StackFlow.REF) {
+                this.out.append(" _lref[").append(local).append("] = 1;");
+            }
+            this.out.append('\n');
             local += this.arguments[index].getSize();
         }
 
@@ -299,9 +328,11 @@ public final class NativeMethodTranslator {
             int entryState = flatBlocks.get(0).stateToken;
             List<FlatBlock> shuffled = new ArrayList<>(flatBlocks);
             Collections.shuffle(shuffled, new Random(this.meta.nextKey()));
+            int maskedSk = this.flatXorKey ^ this.meta.flowMask();
 
             this.out.append("    uint32_t _st = ").append(Integer.toUnsignedString(entryState)).append("u;\n");
-            this.out.append("    const uint32_t _sk = ").append(Integer.toUnsignedString(this.flatXorKey)).append("u;\n");
+            this.out.append("    uint32_t _sk = ").append(Integer.toUnsignedString(maskedSk))
+                    .append("u ^ kn_flow_mask;\n");
             this.out.append("    for (;;) {\n");
             this.out.append("        switch (_st ^ _sk) {\n");
             for (FlatBlock block : shuffled) {
@@ -327,7 +358,7 @@ public final class NativeMethodTranslator {
                         .append("u; break;\n");
                 this.out.append("        }\n");
             }
-            this.out.append("        default: ").append(CType.defaultReturn(this.result.getDescriptor())).append('\n');
+            this.out.append("        default: ").append(popDefaultReturn()).append('\n');
             this.out.append("        }\n");
             this.out.append("    }\n");
         } else {
@@ -353,31 +384,49 @@ public final class NativeMethodTranslator {
                     this.emitExceptionCheck(index);
                 }
             }
-            this.out.append("    ").append(CType.defaultReturn(this.result.getDescriptor())).append('\n');
+            this.out.append("    ").append(popDefaultReturn()).append('\n');
         }
         return this.out.append("}\n").toString();
     }
 
     private String jumpToLabel(int labelIndex) {
+        return jumpToLabel(labelIndex, -1);
+    }
+
+    private String jumpToLabel(int labelIndex, int fromIndex) {
+        String compact = "";
+        if (fromIndex >= 0 && labelIndex <= fromIndex) {
+            StackFlow.State targetState = labelIndex < this.states.length ? this.states[labelIndex] : null;
+            if (targetState != null && targetState.height() <= 64) {
+                compact = "if (_kn_allocs >= 48u && !(*env)->ExceptionCheck(env)) { "
+                        + "kn_compact_frame(env, local, _lref, " + this.localCount + ", stack, 0x"
+                        + Long.toHexString(targetState.refMask()) + "ULL, " + targetState.height()
+                        + "); _kn_allocs = 0u; } ";
+            }
+        }
         if (this.flattened) {
             Integer tok = this.labelToState.get(labelIndex);
             if (tok == null) {
                 throw new IllegalStateException("Missing flat state for label " + labelIndex);
             }
-            return "{ _st = " + Integer.toUnsignedString(tok) + "u; break; }";
+            return "{ " + compact + "_st = " + Integer.toUnsignedString(tok) + "u; break; }";
         }
-        return "goto L" + labelIndex + ";";
+        if (compact.isEmpty()) {
+            return "goto L" + labelIndex + ";";
+        }
+        return "{ " + compact + "goto L" + labelIndex + "; }";
     }
 
     private void emitExceptionCheck(int index) {
         List<HandlerEntry> handlers = this.handlersByInsn.get(index);
         if (handlers == null || handlers.isEmpty()) {
-            this.line("if ((*env)->ExceptionCheck(env)) { " + CType.defaultReturn(this.result.getDescriptor()) + " }");
+            this.line("if ((*env)->ExceptionCheck(env)) { " + popDefaultReturn() + " }");
             return;
         }
         this.out.append("    if ((*env)->ExceptionCheck(env)) {\n");
         this.out.append("        jthrowable _ex = (*env)->ExceptionOccurred(env);\n");
         this.out.append("        (*env)->ExceptionClear(env);\n");
+        this.out.append("        _kn_allocs++;\n");
         this.emitHandlerDispatch("_ex", handlers);
         this.out.append("    }\n");
     }
@@ -392,13 +441,13 @@ public final class NativeMethodTranslator {
                 break;
             }
             this.out.append("        { jclass _ec = ").append(cachedClass(entry.exceptionType)).append("; ")
-                    .append("if ((*env)->ExceptionCheck(env)) { ").append(CType.defaultReturn(this.result.getDescriptor())).append(" } ")
+                    .append("if ((*env)->ExceptionCheck(env)) { ").append(popDefaultReturn()).append(" } ")
                     .append("if (_ec != NULL && (*env)->IsInstanceOf(env, ").append(exVar).append(", _ec)) { ")
                     .append("stack[0].l = ").append(exVar).append("; ").append(jumpToLabel(entry.handlerIndex)).append(" } }\n");
         }
         if (!hasCatchAll) {
             this.out.append("        (*env)->Throw(env, ").append(exVar).append("); ")
-                    .append(CType.defaultReturn(this.result.getDescriptor())).append('\n');
+                    .append(popDefaultReturn()).append('\n');
         }
     }
 
@@ -545,7 +594,7 @@ public final class NativeMethodTranslator {
                 this.line("stack[" + (after - 1) + "].i = " + ((IntInsnNode) node).operand + ";");
                 return;
             case Opcodes.LDC:
-                this.emitLdc((LdcInsnNode) node, after - 1);
+                this.emitLdc((LdcInsnNode) node, after - 1, before, after, index);
                 return;
             case Opcodes.ILOAD:
             case Opcodes.FLOAD:
@@ -562,9 +611,10 @@ public final class NativeMethodTranslator {
             case Opcodes.ASTORE:
             case Opcodes.LSTORE:
             case Opcodes.DSTORE: {
+                int v = ((VarInsnNode) node).var;
                 String member = memberOf(loadOf(opcode));
-                this.line("local[" + ((VarInsnNode) node).var + "]." + member + " = stack["
-                        + (before - 1) + "]." + member + ";");
+                this.line("local[" + v + "]." + member + " = stack[" + (before - 1) + "]." + member
+                        + "; _lref[" + v + "] = " + (opcode == Opcodes.ASTORE ? "1;" : "0;"));
                 return;
             }
             case Opcodes.ARRAYLENGTH:
@@ -596,7 +646,7 @@ public final class NativeMethodTranslator {
             case Opcodes.AALOAD:
                 this.emitNullCheck(before - 2, index);
                 this.line("stack[" + (before - 2) + "].l = (*env)->GetObjectArrayElement(env, (jobjectArray) stack["
-                        + (before - 2) + "].l, stack[" + (before - 1) + "].i);");
+                        + (before - 2) + "].l, stack[" + (before - 1) + "].i); _kn_allocs++;");
                 return;
             case Opcodes.IASTORE:
                 this.emitArrayStore(before, index, "Int", "jint", 'i');
@@ -812,83 +862,87 @@ public final class NativeMethodTranslator {
                 this.cmp(before, 'd', true);
                 return;
             case Opcodes.IFEQ:
-                this.branch("stack[" + (before - 1) + "].i == 0", node);
+                this.branch("stack[" + (before - 1) + "].i == 0", node, index);
                 return;
             case Opcodes.IFNE:
-                this.branch("stack[" + (before - 1) + "].i != 0", node);
+                this.branch("stack[" + (before - 1) + "].i != 0", node, index);
                 return;
             case Opcodes.IFLT:
-                this.branch("stack[" + (before - 1) + "].i < 0", node);
+                this.branch("stack[" + (before - 1) + "].i < 0", node, index);
                 return;
             case Opcodes.IFGE:
-                this.branch("stack[" + (before - 1) + "].i >= 0", node);
+                this.branch("stack[" + (before - 1) + "].i >= 0", node, index);
                 return;
             case Opcodes.IFGT:
-                this.branch("stack[" + (before - 1) + "].i > 0", node);
+                this.branch("stack[" + (before - 1) + "].i > 0", node, index);
                 return;
             case Opcodes.IFLE:
-                this.branch("stack[" + (before - 1) + "].i <= 0", node);
+                this.branch("stack[" + (before - 1) + "].i <= 0", node, index);
                 return;
             case Opcodes.IFNULL:
-                this.branch("stack[" + (before - 1) + "].l == NULL", node);
+                this.branch("stack[" + (before - 1) + "].l == NULL", node, index);
                 return;
             case Opcodes.IFNONNULL:
-                this.branch("stack[" + (before - 1) + "].l != NULL", node);
+                this.branch("stack[" + (before - 1) + "].l != NULL", node, index);
                 return;
             case Opcodes.IF_ICMPEQ:
-                this.branch(this.compare(before, "=="), node);
+                this.branch(this.compare(before, "=="), node, index);
                 return;
             case Opcodes.IF_ICMPNE:
-                this.branch(this.compare(before, "!="), node);
+                this.branch(this.compare(before, "!="), node, index);
                 return;
             case Opcodes.IF_ICMPLT:
-                this.branch(this.compare(before, "<"), node);
+                this.branch(this.compare(before, "<"), node, index);
                 return;
             case Opcodes.IF_ICMPGE:
-                this.branch(this.compare(before, ">="), node);
+                this.branch(this.compare(before, ">="), node, index);
                 return;
             case Opcodes.IF_ICMPGT:
-                this.branch(this.compare(before, ">"), node);
+                this.branch(this.compare(before, ">"), node, index);
                 return;
             case Opcodes.IF_ICMPLE:
-                this.branch(this.compare(before, "<="), node);
+                this.branch(this.compare(before, "<="), node, index);
                 return;
             case Opcodes.IF_ACMPEQ:
-                this.branch("(*env)->IsSameObject(env, stack[" + (before - 2) + "].l, stack[" + (before - 1) + "].l)", node);
+                this.branch("(*env)->IsSameObject(env, stack[" + (before - 2) + "].l, stack[" + (before - 1) + "].l)", node, index);
                 return;
             case Opcodes.IF_ACMPNE:
-                this.branch("!(*env)->IsSameObject(env, stack[" + (before - 2) + "].l, stack[" + (before - 1) + "].l)", node);
+                this.branch("!(*env)->IsSameObject(env, stack[" + (before - 2) + "].l, stack[" + (before - 1) + "].l)", node, index);
                 return;
             case Opcodes.GOTO:
-                this.line(this.jumpToLabel(this.indexes.get(((JumpInsnNode) node).label)));
+                this.line(this.jumpToLabel(this.indexes.get(((JumpInsnNode) node).label), index));
                 return;
             case Opcodes.TABLESWITCH:
-                this.emitTableSwitch((TableSwitchInsnNode) node, before);
+                this.emitTableSwitch((TableSwitchInsnNode) node, before, index);
                 return;
             case Opcodes.LOOKUPSWITCH:
-                this.emitLookupSwitch((LookupSwitchInsnNode) node, before);
+                this.emitLookupSwitch((LookupSwitchInsnNode) node, before, index);
                 return;
             case Opcodes.IRETURN: {
                 String retDesc = this.result.getDescriptor();
-                if ("Z".equals(retDesc)) {
-                    this.line("return (jboolean)(stack[" + (before - 1) + "].i & 1);");
-                } else {
-                    this.line("return (" + CType.declare(retDesc) + ") stack[" + (before - 1) + "].i;");
-                }
+                String decl = CType.declare(retDesc);
+                String expr = "Z".equals(retDesc)
+                        ? "(jboolean)(stack[" + (before - 1) + "].i & 1)"
+                        : "(" + decl + ") stack[" + (before - 1) + "].i";
+                this.line("{ " + decl + " _rv = " + expr + "; (*env)->PopLocalFrame(env, NULL); return _rv; }");
                 return;
             }
             case Opcodes.FRETURN:
-                this.line("return stack[" + (before - 1) + "].f;");
+                this.line("{ jfloat _rv = stack[" + (before - 1) + "].f; (*env)->PopLocalFrame(env, NULL); return _rv; }");
                 return;
             case Opcodes.LRETURN:
-            case Opcodes.DRETURN:
-                this.line("return stack[" + (before - 1) + "]." + CType.slot(this.result.getDescriptor()) + ";");
+            case Opcodes.DRETURN: {
+                String decl = CType.declare(this.result.getDescriptor());
+                char sl = CType.slot(this.result.getDescriptor());
+                this.line("{ " + decl + " _rv = stack[" + (before - 1) + "]." + sl + "; (*env)->PopLocalFrame(env, NULL); return _rv; }");
                 return;
+            }
             case Opcodes.ARETURN:
-                this.line("return (" + CType.declare(this.result.getDescriptor()) + ") stack[" + (before - 1) + "].l;");
+                this.line("return (" + CType.declare(this.result.getDescriptor())
+                        + ") (*env)->PopLocalFrame(env, stack[" + (before - 1) + "].l);");
                 return;
             case Opcodes.RETURN:
-                this.line("return;");
+                this.line("{ (*env)->PopLocalFrame(env, NULL); return; }");
                 return;
             case Opcodes.GETSTATIC:
             case Opcodes.PUTSTATIC:
@@ -902,21 +956,39 @@ public final class NativeMethodTranslator {
             case Opcodes.INVOKEINTERFACE:
                 this.emitInvoke((MethodInsnNode) node, opcode, before, after, index);
                 return;
-            case Opcodes.INVOKEDYNAMIC:
-                this.emitStringConcat((InvokeDynamicInsnNode) node, before, after);
+            case Opcodes.INVOKEDYNAMIC: {
+                InvokeDynamicInsnNode indy = (InvokeDynamicInsnNode) node;
+                if (isSupportedStringConcat(indy)) {
+                    this.emitStringConcat(indy, before, after);
+                } else {
+                    if (this.bridge == null) {
+                        throw new IllegalStateException("BridgeEmitter required for invokedynamic " + indy.name);
+                    }
+                    String bridgeName = this.bridge.bridgeInvokeDynamic(indy);
+                    MethodInsnNode call = new MethodInsnNode(
+                            Opcodes.INVOKESTATIC, this.owner, bridgeName, indy.desc, false);
+                    this.emitInvoke(call, Opcodes.INVOKESTATIC, before, after, index);
+                }
                 return;
+            }
             case Opcodes.NEW:
                 this.line("{ jclass _c = " + cachedClass(((TypeInsnNode) node).desc)
-                        + "; if (_c != NULL) stack[" + (after - 1) + "].l = (*env)->AllocObject(env, _c); }");
+                        + "; if (_c != NULL) { stack[" + (after - 1) + "].l = (*env)->AllocObject(env, _c); _kn_allocs++; } }");
                 return;
             case Opcodes.NEWARRAY:
+                this.line("if (stack[" + (before - 1) + "].i < 0) { "
+                        + throwCall("java/lang/NegativeArraySizeException", "") + "; }");
+                this.emitExceptionCheck(index);
                 this.line("stack[" + (after - 1) + "].l = (*env)->New" + newArraySuffix(((IntInsnNode) node).operand)
-                        + "Array(env, stack[" + (before - 1) + "].i);");
+                        + "Array(env, stack[" + (before - 1) + "].i); _kn_allocs++;");
                 return;
             case Opcodes.ANEWARRAY:
+                this.line("if (stack[" + (before - 1) + "].i < 0) { "
+                        + throwCall("java/lang/NegativeArraySizeException", "") + "; }");
+                this.emitExceptionCheck(index);
                 this.line("{ jclass _c = " + cachedClass(((TypeInsnNode) node).desc)
-                        + "; if (_c != NULL) stack[" + (after - 1) + "].l = (*env)->NewObjectArray(env, stack["
-                        + (before - 1) + "].i, _c, NULL); }");
+                        + "; if (_c != NULL) { stack[" + (after - 1) + "].l = (*env)->NewObjectArray(env, stack["
+                        + (before - 1) + "].i, _c, NULL); _kn_allocs++; } }");
                 return;
             case Opcodes.MULTIANEWARRAY:
                 this.emitMultiANewArray((MultiANewArrayInsnNode) node, before, after);
@@ -978,12 +1050,12 @@ public final class NativeMethodTranslator {
         this.out.append("    {\n");
         this.out.append("        jthrowable _ex = (jthrowable) stack[").append(before - 1).append("].l;\n");
         this.out.append("        if (_ex == NULL) { ").append(throwCall("java/lang/NullPointerException", ""))
-                .append("; _ex = (*env)->ExceptionOccurred(env); (*env)->ExceptionClear(env); }\n");
+                .append("; _ex = (*env)->ExceptionOccurred(env); (*env)->ExceptionClear(env); _kn_allocs++; }\n");
         if (handlers != null && !handlers.isEmpty()) {
             this.emitHandlerDispatch("_ex", handlers);
         } else {
             this.out.append("        (*env)->Throw(env, _ex); ")
-                    .append(CType.defaultReturn(this.result.getDescriptor())).append('\n');
+                    .append(popDefaultReturn()).append('\n');
         }
         this.out.append("    }\n");
     }
@@ -1007,13 +1079,14 @@ public final class NativeMethodTranslator {
         String accessor = CType.accessor(node.desc);
         char slot = CType.slot(node.desc);
         boolean isStaticField = opcode == Opcodes.GETSTATIC || opcode == Opcodes.PUTSTATIC;
+        boolean refResult = StackFlow.kind(node.desc) == StackFlow.REF;
         String clsExpr = cachedClass(node.owner);
         String fidExpr = cachedField(node.owner, node.name, node.desc, isStaticField, "_c");
         switch (opcode) {
             case Opcodes.GETSTATIC:
                 this.line("{ jclass _c = " + clsExpr + "; if (_c != NULL) { jfieldID _f = " + fidExpr
-                        + "; if (_f != NULL) stack[" + (after - 1) + "]." + slot + " = (*env)->GetStatic"
-                        + accessor + "Field(env, _c, _f); } }");
+                        + "; if (_f != NULL) { stack[" + (after - 1) + "]." + slot + " = (*env)->GetStatic"
+                        + accessor + "Field(env, _c, _f);" + (refResult ? " _kn_allocs++;" : "") + " } } }");
                 return;
             case Opcodes.PUTSTATIC:
                 this.line("{ jclass _c = " + clsExpr + "; if (_c != NULL) { jfieldID _f = " + fidExpr
@@ -1023,8 +1096,8 @@ public final class NativeMethodTranslator {
             case Opcodes.GETFIELD:
                 this.emitNullCheck(before - 1, index);
                 this.line("{ jclass _c = " + clsExpr + "; if (_c != NULL) { jfieldID _f = " + fidExpr
-                        + "; if (_f != NULL) stack[" + (after - 1) + "]." + slot + " = (*env)->Get"
-                        + accessor + "Field(env, stack[" + (before - 1) + "].l, _f); } }");
+                        + "; if (_f != NULL) { stack[" + (after - 1) + "]." + slot + " = (*env)->Get"
+                        + accessor + "Field(env, stack[" + (before - 1) + "].l, _f);" + (refResult ? " _kn_allocs++;" : "") + " } } }");
                 return;
             case Opcodes.PUTFIELD:
                 this.emitNullCheck(before - 2, index);
@@ -1077,7 +1150,7 @@ public final class NativeMethodTranslator {
                 .append("u, _dsb, sizeof(_dsb), &_dn); ")
                 .append("if (_ds != NULL) { stack[").append(after - 1)
                 .append("].l = kn_multianewarray_entry(env, _ds, _dims, ").append(dims)
-                .append("); kn_meta_free(_ds, _dsb, _dn); } }");
+                .append("); kn_meta_free(_ds, _dsb, _dn); _kn_allocs++; } }");
         this.line(sb.toString());
     }
 
@@ -1135,7 +1208,8 @@ public final class NativeMethodTranslator {
         }
 
         this.out.append("                jmethodID _ts = ").append(sbToStr).append(";\n");
-        this.out.append("                if (_ts != NULL) stack[").append(after - 1).append("].l = (*env)->CallObjectMethod(env, _sb, _ts);\n");
+        this.out.append("                if (_ts != NULL) { stack[").append(after - 1)
+                .append("].l = (*env)->CallObjectMethod(env, _sb, _ts); _kn_allocs++; }\n");
         this.out.append("            } while (0);\n");
         this.out.append("        }\n");
         this.out.append("        if (_sb != NULL) (*env)->DeleteLocalRef(env, _sb);\n");
@@ -1161,7 +1235,7 @@ public final class NativeMethodTranslator {
         this.out.append("};\n");
         if (this.options.isStringObfuscationEnabled()) {
             this.out.append("                  jstring _frag = kn_str_dec(env, _cs, ").append(value.length())
-                    .append(", 0x").append(Long.toHexString(key)).append("ULL);\n");
+                    .append(", 0x").append(Long.toHexString(key)).append("ULL, 0);\n");
         } else {
             this.out.append("                  jstring _frag = (*env)->NewString(env, _cs, ").append(value.length()).append(");\n");
         }
@@ -1225,6 +1299,7 @@ public final class NativeMethodTranslator {
         Type[] argumentTypes = Type.getArgumentTypes(node.desc);
         Type returnType = Type.getReturnType(node.desc);
         boolean isStaticCall = opcode == Opcodes.INVOKESTATIC;
+        boolean refResult = returnType.getSort() != Type.VOID && StackFlow.kind(returnType.getDescriptor()) == StackFlow.REF;
         int base = before - argumentTypes.length - (isStaticCall ? 0 : 1);
         if (!isStaticCall) {
             this.emitNullCheck(base, index);
@@ -1250,7 +1325,11 @@ public final class NativeMethodTranslator {
                     .append("].l, _m");
             this.appendArguments(call, argumentTypes, base + 1);
         }
-        call.append("); } } }");
+        call.append(");");
+        if (refResult) {
+            call.append(" _kn_allocs++;");
+        }
+        call.append(" } } }");
         this.line(call.toString());
     }
 
@@ -1281,7 +1360,7 @@ public final class NativeMethodTranslator {
         }
     }
 
-    private void emitLdc(LdcInsnNode node, int target) {
+    private void emitLdc(LdcInsnNode node, int target, int before, int after, int index) {
         Object constant = node.cst;
         if (constant instanceof Integer) {
             int v = (Integer) constant;
@@ -1299,6 +1378,15 @@ public final class NativeMethodTranslator {
             this.emitString((String) constant, target);
         } else if (constant instanceof Type) {
             this.emitClassLiteral((Type) constant, target);
+        } else if (constant instanceof ConstantDynamic) {
+            if (this.bridge == null) {
+                throw new IllegalStateException("BridgeEmitter required for ConstantDynamic");
+            }
+            ConstantDynamic condy = (ConstantDynamic) constant;
+            String bridgeName = this.bridge.bridgeConstantDynamic(condy);
+            MethodInsnNode call = new MethodInsnNode(
+                    Opcodes.INVOKESTATIC, this.owner, bridgeName, "()" + condy.getDescriptor(), false);
+            this.emitInvoke(call, Opcodes.INVOKESTATIC, before, after, index);
         } else {
             throw new IllegalStateException("Unsupported LDC constant " + constant);
         }
@@ -1306,7 +1394,8 @@ public final class NativeMethodTranslator {
 
     private void emitString(String value, int target) {
         if (value.isEmpty()) {
-            this.line("{ static const jchar _e[1] = {0}; stack[" + target + "].l = (*env)->NewString(env, _e, 0); }");
+            this.line("{ static const jchar _e[1] = {0}; stack[" + target
+                    + "].l = kn_intern(env, (*env)->NewString(env, _e, 0)); _kn_allocs++; }");
             return;
         }
         long key = this.meta.nextKey();
@@ -1323,10 +1412,10 @@ public final class NativeMethodTranslator {
         this.out.append("};\n");
         if (this.options.isStringObfuscationEnabled()) {
             this.out.append("      stack[").append(target).append("].l = kn_str_dec(env, _s, ")
-                    .append(value.length()).append(", 0x").append(Long.toHexString(key)).append("ULL); }\n");
+                    .append(value.length()).append(", 0x").append(Long.toHexString(key)).append("ULL, 1); _kn_allocs++; }\n");
         } else {
-            this.out.append("      stack[").append(target).append("].l = (*env)->NewString(env, _s, ")
-                    .append(value.length()).append("); }\n");
+            this.out.append("      stack[").append(target).append("].l = kn_intern(env, (*env)->NewString(env, _s, ")
+                    .append(value.length()).append(")); _kn_allocs++; }\n");
         }
     }
 
@@ -1343,13 +1432,13 @@ public final class NativeMethodTranslator {
                 String wrapper = wrapperClass(type.getSort());
                 String fid = cachedField(wrapper, "TYPE", "Ljava/lang/Class;", true, "_w");
                 this.line("{ jclass _w = " + cachedClass(wrapper) + "; if (_w != NULL) { jfieldID _f = " + fid
-                        + "; if (_f != NULL) stack[" + target + "].l = (*env)->GetStaticObjectField(env, _w, _f); } }");
+                        + "; if (_f != NULL) { stack[" + target + "].l = (*env)->GetStaticObjectField(env, _w, _f); _kn_allocs++; } } }");
                 return;
             }
             case Type.VOID: {
                 String fid = cachedField("java/lang/Void", "TYPE", "Ljava/lang/Class;", true, "_w");
                 this.line("{ jclass _w = " + cachedClass("java/lang/Void") + "; if (_w != NULL) { jfieldID _f = " + fid
-                        + "; if (_f != NULL) stack[" + target + "].l = (*env)->GetStaticObjectField(env, _w, _f); } }");
+                        + "; if (_f != NULL) { stack[" + target + "].l = (*env)->GetStaticObjectField(env, _w, _f); _kn_allocs++; } } }");
                 return;
             }
             case Type.ARRAY:
@@ -1396,9 +1485,9 @@ public final class NativeMethodTranslator {
                 + ") ? -1 : ((" + a + " == " + b + ") ? 0 : " + nan + "));");
     }
 
-    private void branch(String condition, AbstractInsnNode node) {
+    private void branch(String condition, AbstractInsnNode node, int fromIndex) {
         int targetIdx = this.indexes.get(((JumpInsnNode) node).label);
-        this.line("if (" + condition + ") " + this.jumpToLabel(targetIdx));
+        this.line("if (" + condition + ") " + this.jumpToLabel(targetIdx, fromIndex));
     }
 
     private String compare(int before, String operator) {
@@ -1409,25 +1498,25 @@ public final class NativeMethodTranslator {
         return value == Integer.MIN_VALUE ? "INT32_MIN" : Integer.toString(value);
     }
 
-    private void emitTableSwitch(TableSwitchInsnNode node, int before) {
+    private void emitTableSwitch(TableSwitchInsnNode node, int before, int fromIndex) {
         this.out.append("    switch (stack[").append(before - 1).append("].i) {\n");
         for (int index = 0; index < node.labels.size(); index++) {
             this.out.append("        case ").append(cIntCase(node.min + index)).append(": ")
-                    .append(this.jumpToLabel(this.indexes.get(node.labels.get(index)))).append('\n');
+                    .append(this.jumpToLabel(this.indexes.get(node.labels.get(index)), fromIndex)).append('\n');
         }
-        this.out.append("        default: ").append(this.jumpToLabel(this.indexes.get(node.dflt))).append("\n    }\n");
+        this.out.append("        default: ").append(this.jumpToLabel(this.indexes.get(node.dflt), fromIndex)).append("\n    }\n");
         if (this.flattened) {
             this.line("break;");
         }
     }
 
-    private void emitLookupSwitch(LookupSwitchInsnNode node, int before) {
+    private void emitLookupSwitch(LookupSwitchInsnNode node, int before, int fromIndex) {
         this.out.append("    switch (stack[").append(before - 1).append("].i) {\n");
         for (int index = 0; index < node.keys.size(); index++) {
             this.out.append("        case ").append(cIntCase(node.keys.get(index))).append(": ")
-                    .append(this.jumpToLabel(this.indexes.get(node.labels.get(index)))).append('\n');
+                    .append(this.jumpToLabel(this.indexes.get(node.labels.get(index)), fromIndex)).append('\n');
         }
-        this.out.append("        default: ").append(this.jumpToLabel(this.indexes.get(node.dflt))).append("\n    }\n");
+        this.out.append("        default: ").append(this.jumpToLabel(this.indexes.get(node.dflt), fromIndex)).append("\n    }\n");
         if (this.flattened) {
             this.line("break;");
         }

@@ -1,5 +1,18 @@
 # Changelog
 
+## v1.3.0
+
+### Added
+- **Lock-Free Atomic `NativeMetaPool` & `JNI_OnUnload`**: replaced unsynchronized `kn_cc[]`/`kn_mc[]`/`kn_fc[]` caches with cross-compiler acquire/release atomics + CAS (`InterlockedCompareExchangePointer` on MSVC, `__atomic_*` on GCC/Clang/Zig) preventing duplicate `NewGlobalRef` leaks, and added `JNI_OnUnload` to release cached global references cleanly.
+- **Runtime-Coupled Keys & `-O2`-Proof Flow Flattening**: derives `kn_rt_key` and `volatile uint32_t kn_flow_mask` inside `JNI_OnLoad` (coupled to `kn_native_debugger_present()`), preventing static key dumps and `-O2` constant-folding of flattened `switch (_st ^ _sk)` state machines.
+- **`LambdaMetafactory`, Java `record` `ObjectMethods.bootstrap`, & `ConstantDynamic` Support**: generates private synthetic same-class bridge methods (`$kn_id_*`, `$kn_cd_*`) so methods containing lambdas, Java records, or `ConstantDynamic` / `Kiwi Guard` `invokedynamic` calls translate natively — unlocking end-to-end `Kiwi Guard v2.4.0 -> Kiwi Native v1.3.0` chaining.
+- **Loop-Safe JNI Local-Ref Compaction (`kn_compact_frame`)**: wraps translated native methods in `PushLocalFrame`/`PopLocalFrame` and compacts live object references at loop backedges using exact `StackFlow` reference-slot masks, eliminating local-ref table overflows in large object-allocating loops under `-Xcheck:jni`.
+- **Parallel Multi-TU Compilation & Batched `RegisterNatives`**: splits larger JARs across parallel C translation units (`kn_runtime.h`/`kn_runtime.c`/`kn_unit_*.c`, MSVC `/MP`), registers methods per class in a single batched `RegisterNatives` call, pins Zig Linux targets to glibc `2.17` (`x86_64-linux-gnu.2.17`, `aarch64-linux-gnu.2.17`), switches MSVC builds to static CRT (`/MT`), fixes Windows ARM64 `vswhere` discovery, and restricts extracted POSIX temp files/directories to owner-only permissions.
+
+### Fixed
+- Added `< 0` `NegativeArraySizeException` checks before `NEWARRAY` and `ANEWARRAY`.
+- Interned `LDC` string literals via `kn_intern` so JLS §3.10.5 string-literal identity (`"a" == "a"`) holds across Java and native code.
+
 ## v1.2.0
 
 ### Added

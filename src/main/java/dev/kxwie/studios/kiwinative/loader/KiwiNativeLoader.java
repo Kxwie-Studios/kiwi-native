@@ -292,16 +292,33 @@ public final class KiwiNativeLoader extends InputStream {
         }
     }
 
-    private static File createExtractFile(String ext, boolean useFallback) throws IOException {
-        if (!useFallback) {
-            File tmp = new File(System.getProperty("java.io.tmpdir", "."));
-            sweepStaleTemps(tmp);
-            return File.createTempFile("kn-", ext, tmp);
+    private static void restrictPosixPermissions(File file) {
+        try {
+            file.setReadable(false, false);
+            file.setWritable(false, false);
+            file.setExecutable(false, false);
+            file.setReadable(true, true);
+            file.setWritable(true, true);
+            file.setExecutable(true, true);
+        } catch (SecurityException ignored) {
         }
-        File fallback = new File(System.getProperty("user.home", "."), ".cache/kiwi-native");
-        fallback.mkdirs();
-        sweepStaleTemps(fallback);
-        return File.createTempFile("kn-", ext, fallback);
+    }
+
+    private static File createExtractFile(String ext, boolean useFallback) throws IOException {
+        File baseDir;
+        if (!useFallback) {
+            baseDir = new File(System.getProperty("java.io.tmpdir", "."), "kn-rt-" + Math.abs(System.getProperty("user.name", "u").hashCode()));
+        } else {
+            baseDir = new File(System.getProperty("user.home", "."), ".cache/kiwi-native");
+        }
+        if (!baseDir.exists()) {
+            baseDir.mkdirs();
+        }
+        restrictPosixPermissions(baseDir);
+        sweepStaleTemps(baseDir);
+        File file = File.createTempFile("kn-", ext, baseDir);
+        restrictPosixPermissions(file);
+        return file;
     }
 
     private static void extractAndVerify(

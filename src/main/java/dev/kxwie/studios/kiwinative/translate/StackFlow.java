@@ -6,6 +6,7 @@ import java.util.Deque;
 import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
+import org.objectweb.asm.ConstantDynamic;
 import org.objectweb.asm.Opcodes;
 import org.objectweb.asm.Type;
 import org.objectweb.asm.tree.AbstractInsnNode;
@@ -22,20 +23,42 @@ import org.objectweb.asm.tree.TableSwitchInsnNode;
 import org.objectweb.asm.tree.TryCatchBlockNode;
 
 public final class StackFlow {
-    public static final class State {
-        final int[] categories;
+    public static final int PRIM1 = 1;
+    public static final int PRIM2 = 2;
+    public static final int REF = 3;
 
-        State(int[] categories) {
-            this.categories = categories;
+    public static final class State {
+        final int[] kinds;
+
+        State(int[] kinds) {
+            this.kinds = kinds;
         }
 
         public int height() {
-            return this.categories.length;
+            return this.kinds.length;
         }
 
         public int category(int offsetFromTop) {
-            int index = this.categories.length - 1 - offsetFromTop;
-            return index >= 0 && index < this.categories.length ? this.categories[index] : 1;
+            int index = this.kinds.length - 1 - offsetFromTop;
+            if (index < 0 || index >= this.kinds.length) {
+                return 1;
+            }
+            return this.kinds[index] == PRIM2 ? 2 : 1;
+        }
+
+        public boolean isRef(int slotIndex) {
+            return slotIndex >= 0 && slotIndex < this.kinds.length && this.kinds[slotIndex] == REF;
+        }
+
+        public long refMask() {
+            long mask = 0L;
+            int limit = Math.min(this.kinds.length, 64);
+            for (int i = 0; i < limit; i++) {
+                if (this.kinds[i] == REF) {
+                    mask |= (1L << i);
+                }
+            }
+            return mask;
         }
     }
 
@@ -61,7 +84,7 @@ public final class StackFlow {
                 if (block.handler != null) {
                     Integer idx = indexes.get(block.handler);
                     if (idx != null) {
-                        merge(states, pending, idx, new State(new int[]{1}));
+                        merge(states, pending, idx, new State(new int[]{REF}));
                     }
                 }
             }
@@ -96,15 +119,26 @@ public final class StackFlow {
             pending.addLast(index);
             return;
         }
-        if (existing.categories.length != incoming.categories.length) {
+        if (existing.kinds.length != incoming.kinds.length) {
             return;
         }
         int[] merged = null;
-        for (int i = 0; i < existing.categories.length; i++) {
-            int v = (existing.categories[i] == 2 || incoming.categories[i] == 2) ? 2 : 1;
-            if (v != existing.categories[i]) {
+        for (int i = 0; i < existing.kinds.length; i++) {
+            int a = existing.kinds[i];
+            int b = incoming.kinds[i];
+            int v;
+            if (a == b) {
+                v = a;
+            } else if (a == PRIM2 || b == PRIM2) {
+                v = PRIM2;
+            } else if (a == REF || b == REF) {
+                v = REF;
+            } else {
+                v = PRIM1;
+            }
+            if (v != a) {
                 if (merged == null) {
-                    merged = existing.categories.clone();
+                    merged = existing.kinds.clone();
                 }
                 merged[i] = v;
             }
@@ -167,8 +201,8 @@ public final class StackFlow {
 
     public static State step(AbstractInsnNode node, State input) {
         int op = node.getOpcode();
-        List<Integer> s = new ArrayList<>(input.categories.length + 4);
-        for (int c : input.categories) {
+        List<Integer> s = new ArrayList<>(input.kinds.length + 4);
+        for (int c : input.kinds) {
             s.add(c);
         }
 
@@ -187,6 +221,10 @@ public final class StackFlow {
             case Opcodes.RETURN:
                 break;
             case Opcodes.ACONST_NULL:
+            case Opcodes.ALOAD:
+            case Opcodes.NEW:
+                s.add(REF);
+                break;
             case Opcodes.ICONST_M1:
             case Opcodes.ICONST_0:
             case Opcodes.ICONST_1:
@@ -201,9 +239,7 @@ public final class StackFlow {
             case Opcodes.FCONST_2:
             case Opcodes.ILOAD:
             case Opcodes.FLOAD:
-            case Opcodes.ALOAD:
-            case Opcodes.NEW:
-                s.add(1);
+                s.add(PRIM1);
                 break;
             case Opcodes.LCONST_0:
             case Opcodes.LCONST_1:
@@ -211,11 +247,19 @@ public final class StackFlow {
             case Opcodes.DCONST_1:
             case Opcodes.LLOAD:
             case Opcodes.DLOAD:
-                s.add(2);
+                s.add(PRIM2);
                 break;
             case Opcodes.LDC: {
                 Object cst = ((LdcInsnNode) node).cst;
-                s.add(cst instanceof Long || cst instanceof Double ? 2 : 1);
+                if (cst instanceof Long || cst instanceof Double) {
+                    s.add(PRIM2);
+                } else if (cst instanceof String || cst instanceof Type) {
+                    s.add(REF);
+                } else if (cst instanceof ConstantDynamic) {
+                    s.add(kind(((ConstantDynamic) cst).getDescriptor()));
+                } else {
+                    s.add(PRIM1);
+                }
                 break;
             }
             case Opcodes.ISTORE:
@@ -246,7 +290,7 @@ public final class StackFlow {
                 break;
             case Opcodes.POP2: {
                 int top = popOne(s);
-                if (top == 1) {
+                if (top != PRIM2) {
                     pop(s, 1);
                 }
                 break;
@@ -268,7 +312,7 @@ public final class StackFlow {
             case Opcodes.DUP_X2: {
                 int v1 = popOne(s);
                 int v2 = popOne(s);
-                if (v2 == 2) {
+                if (v2 == PRIM2) {
                     s.add(v1);
                     s.add(v2);
                     s.add(v1);
@@ -283,7 +327,7 @@ public final class StackFlow {
             }
             case Opcodes.DUP2: {
                 int v1 = popOne(s);
-                if (v1 == 2) {
+                if (v1 == PRIM2) {
                     s.add(v1);
                     s.add(v1);
                 } else {
@@ -298,7 +342,7 @@ public final class StackFlow {
             case Opcodes.DUP2_X1: {
                 int v1 = popOne(s);
                 int v2 = popOne(s);
-                if (v1 == 2) {
+                if (v1 == PRIM2) {
                     s.add(v1);
                     s.add(v2);
                     s.add(v1);
@@ -315,11 +359,11 @@ public final class StackFlow {
             case Opcodes.DUP2_X2: {
                 int v1 = popOne(s);
                 int v2 = popOne(s);
-                if (v1 == 2 && v2 == 2) {
+                if (v1 == PRIM2 && v2 == PRIM2) {
                     s.add(v1);
                     s.add(v2);
                     s.add(v1);
-                } else if (v1 == 2) {
+                } else if (v1 == PRIM2) {
                     int v3 = popOne(s);
                     s.add(v1);
                     s.add(v3);
@@ -327,7 +371,7 @@ public final class StackFlow {
                     s.add(v1);
                 } else {
                     int v3 = popOne(s);
-                    if (v3 == 2) {
+                    if (v3 == PRIM2) {
                         s.add(v2);
                         s.add(v1);
                         s.add(v3);
@@ -352,9 +396,12 @@ public final class StackFlow {
                 s.add(v2);
                 break;
             }
+            case Opcodes.AALOAD:
+                pop(s, 2);
+                s.add(REF);
+                break;
             case Opcodes.IALOAD:
             case Opcodes.FALOAD:
-            case Opcodes.AALOAD:
             case Opcodes.BALOAD:
             case Opcodes.CALOAD:
             case Opcodes.SALOAD:
@@ -380,7 +427,7 @@ public final class StackFlow {
             case Opcodes.DCMPL:
             case Opcodes.DCMPG:
                 pop(s, 2);
-                s.add(1);
+                s.add(PRIM1);
                 break;
             case Opcodes.LALOAD:
             case Opcodes.DALOAD:
@@ -401,7 +448,7 @@ public final class StackFlow {
             case Opcodes.DDIV:
             case Opcodes.DREM:
                 pop(s, 2);
-                s.add(2);
+                s.add(PRIM2);
                 break;
             case Opcodes.IASTORE:
             case Opcodes.LASTORE:
@@ -417,8 +464,15 @@ public final class StackFlow {
             case Opcodes.I2D:
             case Opcodes.F2L:
             case Opcodes.F2D:
+            case Opcodes.L2D:
+            case Opcodes.D2L:
                 pop(s, 1);
-                s.add(2);
+                s.add(PRIM2);
+                break;
+            case Opcodes.NEWARRAY:
+            case Opcodes.ANEWARRAY:
+                pop(s, 1);
+                s.add(REF);
                 break;
             case Opcodes.L2I:
             case Opcodes.L2F:
@@ -427,16 +481,9 @@ public final class StackFlow {
             case Opcodes.I2F:
             case Opcodes.F2I:
             case Opcodes.ARRAYLENGTH:
-            case Opcodes.NEWARRAY:
-            case Opcodes.ANEWARRAY:
             case Opcodes.INSTANCEOF:
                 pop(s, 1);
-                s.add(1);
-                break;
-            case Opcodes.L2D:
-            case Opcodes.D2L:
-                pop(s, 1);
-                s.add(2);
+                s.add(PRIM1);
                 break;
             case Opcodes.IF_ICMPEQ:
             case Opcodes.IF_ICMPNE:
@@ -449,14 +496,14 @@ public final class StackFlow {
                 pop(s, 2);
                 break;
             case Opcodes.GETSTATIC:
-                s.add(category(((FieldInsnNode) node).desc));
+                s.add(kind(((FieldInsnNode) node).desc));
                 break;
             case Opcodes.PUTSTATIC:
                 pop(s, 1);
                 break;
             case Opcodes.GETFIELD:
                 pop(s, 1);
-                s.add(category(((FieldInsnNode) node).desc));
+                s.add(kind(((FieldInsnNode) node).desc));
                 break;
             case Opcodes.PUTFIELD:
                 pop(s, 2);
@@ -470,7 +517,7 @@ public final class StackFlow {
                 pop(s, args);
                 Type ret = Type.getReturnType(call.desc);
                 if (ret.getSort() != Type.VOID) {
-                    s.add(ret.getSize());
+                    s.add(kind(ret.getDescriptor()));
                 }
                 break;
             }
@@ -480,13 +527,13 @@ public final class StackFlow {
                 pop(s, args);
                 Type ret = Type.getReturnType(indy.desc);
                 if (ret.getSort() != Type.VOID) {
-                    s.add(ret.getSize());
+                    s.add(kind(ret.getDescriptor()));
                 }
                 break;
             }
             case Opcodes.MULTIANEWARRAY:
                 pop(s, ((MultiANewArrayInsnNode) node).dims);
-                s.add(1);
+                s.add(REF);
                 break;
             default:
                 throw new IllegalStateException("Unsupported stack opcode: " + op);
@@ -499,9 +546,15 @@ public final class StackFlow {
         return new State(next);
     }
 
-    private static int category(String desc) {
+    public static int kind(String desc) {
         char c = desc.charAt(0);
-        return (c == 'J' || c == 'D') ? 2 : 1;
+        if (c == 'J' || c == 'D') {
+            return PRIM2;
+        }
+        if (c == 'L' || c == '[') {
+            return REF;
+        }
+        return PRIM1;
     }
 
     private static void pop(List<Integer> s, int count) {

@@ -7,8 +7,8 @@ public enum Platform {
     WINDOWS_AARCH64("aarch64-windows-gnu", ".dll"),
     MACOS_X86_64("x86_64-macos", ".dylib"),
     MACOS_AARCH64("aarch64-macos", ".dylib"),
-    LINUX_X86_64("x86_64-linux-gnu", ".so"),
-    LINUX_AARCH64("aarch64-linux-gnu", ".so");
+    LINUX_X86_64("x86_64-linux-gnu.2.17", ".so"),
+    LINUX_AARCH64("aarch64-linux-gnu.2.17", ".so");
 
     private final String zigTriple;
     private final String extension;

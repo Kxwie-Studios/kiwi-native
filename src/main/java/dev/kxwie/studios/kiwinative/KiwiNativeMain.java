@@ -18,8 +18,8 @@ import java.util.List;
 public final class KiwiNativeMain {
     private static final String USAGE =
             "Usage:\n"
-            + "  java -jar kiwi-native-1.2.0.jar <input.jar> <output.jar> [config.xml] [--compiler=<path>] [-debug]\n"
-            + "  java -jar kiwi-native-1.2.0.jar --init [config.xml]";
+            + "  java -jar kiwi-native-" + KiwiNativeInfo.VERSION + ".jar <input.jar> <output.jar> [config.xml] [--compiler=<path>] [-debug]\n"
+            + "  java -jar kiwi-native-" + KiwiNativeInfo.VERSION + ".jar --init [config.xml]";
 
     private KiwiNativeMain() {
     }

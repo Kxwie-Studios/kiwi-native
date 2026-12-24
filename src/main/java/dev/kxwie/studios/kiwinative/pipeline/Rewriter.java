@@ -36,6 +36,7 @@ import org.tukaani.xz.LZMA2Options;
 
 public final class Rewriter {
     private static final String MANIFEST_PATH = "META-INF/MANIFEST.MF";
+    private static final int MULTI_TU_METHOD_THRESHOLD = 12;
 
     public static final class RewriteSummary {
         public final int nativizedClasses;
@@ -125,10 +126,12 @@ public final class Rewriter {
             return new RewriteSummary(0, 0, 0, 0, null, loaderMethodName);
         }
 
-        String cSource = emitSource(units, meta, loaderMethodName, config.options());
-        Path cFile = workDir.resolve("kiwi_native.c");
-        Files.writeString(cFile, cSource, StandardCharsets.UTF_8);
-        Log.info("Generated C source (" + kib(cSource.length()) + ") for "
+        List<Path> cFiles = writeCompilationUnits(workDir, units, meta, loaderMethodName, config.options(), totalMethods);
+        long totalCBytes = 0L;
+        for (Path cf : cFiles) {
+            totalCBytes += Files.size(cf);
+        }
+        Log.info("Generated " + cFiles.size() + " C translation unit(s) (" + kib(totalCBytes) + ") for "
                 + totalMethods + " method(s) across " + units.size() + " class(es)");
 
         List<byte[]> libraries = new ArrayList<>();
@@ -136,7 +139,7 @@ public final class Rewriter {
         long offset = 0L;
         for (Platform target : config.targets()) {
             Log.info("Compiling native library for " + target + " using " + compiler.kind());
-            byte[] lib = compiler.compile(cFile, workDir, target, config.options());
+            byte[] lib = compiler.compileUnits(cFiles, workDir, target, config.options());
             String digest = sha256Hex(lib);
             layout.append(target.name()).append(' ')
                     .append(offset).append(' ')
@@ -161,15 +164,113 @@ public final class Rewriter {
                 payloadEntryPath, loaderMethodName);
     }
 
-    public static String emitSource(
-            List<ClassUnit> units, NativeMetaPool meta, String loaderMethodName, Options options
-    ) {
+    private static List<Path> writeCompilationUnits(
+            Path workDir,
+            List<ClassUnit> units,
+            NativeMetaPool meta,
+            String loaderMethodName,
+            Options options,
+            int totalMethods
+    ) throws IOException {
+        if (units.size() <= 1 || totalMethods <= MULTI_TU_METHOD_THRESHOLD) {
+            String single = emitSource(units, meta, loaderMethodName, options);
+            Path cFile = workDir.resolve("kiwi_native.c");
+            Files.writeString(cFile, single, StandardCharsets.UTF_8);
+            return List.of(cFile);
+        }
+
+        RuntimeSlots slots = reserveRuntimeSlots(meta, units);
+        Path header = workDir.resolve("kn_runtime.h");
+        Files.writeString(header, emitRuntimeHeader(options), StandardCharsets.UTF_8);
+
+        Path runtimeC = workDir.resolve("kn_runtime.c");
+        Files.writeString(runtimeC, emitRuntimeSource(meta, slots, false), StandardCharsets.UTF_8);
+
+        int maxTUs = Math.min(Math.max(2, Runtime.getRuntime().availableProcessors()), units.size());
+        int perTu = (units.size() + maxTUs - 1) / maxTUs;
+        List<Path> cFiles = new ArrayList<>();
+        cFiles.add(runtimeC);
+
+        int regCursor = 0;
+        int tuIndex = 0;
+        for (int start = 0; start < units.size(); start += perTu) {
+            int end = Math.min(start + perTu, units.size());
+            StringBuilder sb = new StringBuilder(16384);
+            sb.append("#include \"kn_runtime.h\"\n\n");
+            for (int u = start; u < end; u++) {
+                ClassUnit unit = units.get(u);
+                for (ClassNativizer.Registration reg : unit.registrations) {
+                    sb.append(reg.cSource).append('\n');
+                }
+            }
+            for (int u = start; u < end; u++) {
+                ClassUnit unit = units.get(u);
+                emitBatchedLoader(sb, unit, loaderMethodName, slots.regMetaIds, regCursor);
+                regCursor += unit.registrations.size();
+            }
+            Path tuFile = workDir.resolve("kn_unit_" + (tuIndex++) + ".c");
+            Files.writeString(tuFile, sb.toString(), StandardCharsets.UTF_8);
+            cFiles.add(tuFile);
+        }
+        return cFiles;
+    }
+
+    private static final class RuntimeSlots {
+        final int boolArrSlot;
+        final int boolArrNameId;
+        final int oomSlot;
+        final int oomNameId;
+        final int naseSlot;
+        final int naseNameId;
+        final int objSlot;
+        final int objNameId;
+        final int strSlot;
+        final int strNameId;
+        final int internMidSlot;
+        final int internNameId;
+        final int internDescId;
+        final List<int[]> regMetaIds;
+
+        RuntimeSlots(
+                int boolArrSlot, int boolArrNameId,
+                int oomSlot, int oomNameId,
+                int naseSlot, int naseNameId,
+                int objSlot, int objNameId,
+                int strSlot, int strNameId,
+                int internMidSlot, int internNameId, int internDescId,
+                List<int[]> regMetaIds
+        ) {
+            this.boolArrSlot = boolArrSlot;
+            this.boolArrNameId = boolArrNameId;
+            this.oomSlot = oomSlot;
+            this.oomNameId = oomNameId;
+            this.naseSlot = naseSlot;
+            this.naseNameId = naseNameId;
+            this.objSlot = objSlot;
+            this.objNameId = objNameId;
+            this.strSlot = strSlot;
+            this.strNameId = strNameId;
+            this.internMidSlot = internMidSlot;
+            this.internNameId = internNameId;
+            this.internDescId = internDescId;
+            this.regMetaIds = regMetaIds;
+        }
+    }
+
+    private static RuntimeSlots reserveRuntimeSlots(NativeMetaPool meta, List<ClassUnit> units) {
         int boolArrSlot = meta.classSlot("[Z");
         int boolArrNameId = meta.internString("[Z");
         int oomSlot = meta.classSlot("java/lang/OutOfMemoryError");
         int oomNameId = meta.internString("java/lang/OutOfMemoryError");
         int naseSlot = meta.classSlot("java/lang/NegativeArraySizeException");
         int naseNameId = meta.internString("java/lang/NegativeArraySizeException");
+        int objSlot = meta.classSlot("java/lang/Object");
+        int objNameId = meta.internString("java/lang/Object");
+        int strSlot = meta.classSlot("java/lang/String");
+        int strNameId = meta.internString("java/lang/String");
+        int internMidSlot = meta.methodSlot("java/lang/String", "intern", "()Ljava/lang/String;", false);
+        int internNameId = meta.internString("intern");
+        int internDescId = meta.internString("()Ljava/lang/String;");
 
         List<int[]> regMetaIds = new ArrayList<>();
         for (ClassUnit unit : units) {
@@ -177,56 +278,101 @@ public final class Rewriter {
                 regMetaIds.add(new int[]{meta.internString(reg.name), meta.internString(reg.descriptor)});
             }
         }
+        return new RuntimeSlots(
+                boolArrSlot, boolArrNameId,
+                oomSlot, oomNameId,
+                naseSlot, naseNameId,
+                objSlot, objNameId,
+                strSlot, strNameId,
+                internMidSlot, internNameId, internDescId,
+                regMetaIds
+        );
+    }
 
-        StringBuilder out = new StringBuilder(65536);
-        out.append("#ifdef _WIN32\n")
-                .append("#define WIN32_LEAN_AND_MEAN\n")
-                .append("#include <windows.h>\n")
-                .append("#elif defined(__APPLE__)\n")
-                .append("#include <sys/types.h>\n")
-                .append("#include <sys/sysctl.h>\n")
-                .append("#include <unistd.h>\n")
-                .append("#elif defined(__linux__)\n")
-                .append("#include <stdio.h>\n")
-                .append("#endif\n")
-                .append("#include <jni.h>\n")
-                .append("#include <stdint.h>\n")
-                .append("#include <stdlib.h>\n")
-                .append("#include <string.h>\n")
-                .append("#include <math.h>\n")
-                .append("#include <limits.h>\n\n")
-                .append("#define KN_ANTI_DEBUG ").append(options != null && options.isAntiDebugEnabled() ? "1\n\n" : "0\n\n");
+    private static String emitIncludes(Options options) {
+        return "#ifdef _WIN32\n"
+                + "#define WIN32_LEAN_AND_MEAN\n"
+                + "#include <windows.h>\n"
+                + "#elif defined(__APPLE__)\n"
+                + "#include <sys/types.h>\n"
+                + "#include <sys/sysctl.h>\n"
+                + "#include <unistd.h>\n"
+                + "#elif defined(__linux__)\n"
+                + "#include <stdio.h>\n"
+                + "#endif\n"
+                + "#include <jni.h>\n"
+                + "#include <stdint.h>\n"
+                + "#include <stdlib.h>\n"
+                + "#include <string.h>\n"
+                + "#include <math.h>\n"
+                + "#include <limits.h>\n\n"
+                + "#define KN_ANTI_DEBUG " + (options != null && options.isAntiDebugEnabled() ? "1\n\n" : "0\n\n");
+    }
 
-        out.append(meta.emitC());
+    private static String emitRuntimeHeader(Options options) {
+        return "#ifndef KN_RUNTIME_H\n#define KN_RUNTIME_H\n"
+                + emitIncludes(options)
+                + "extern volatile uint32_t kn_flow_mask;\n"
+                + "extern uint64_t kn_sm64(uint64_t x);\n"
+                + "extern void kn_wipe(void *ptr, size_t n);\n"
+                + "extern char *kn_meta_dec(uint32_t id, char *sbuf, size_t scap, size_t *out_len);\n"
+                + "extern void kn_meta_free(char *p, char *sbuf, size_t len);\n"
+                + "extern jclass kn_cls(JNIEnv *env, uint32_t slot, uint32_t name_id);\n"
+                + "extern jmethodID kn_mid(JNIEnv *env, uint32_t slot, jclass cls, uint32_t name_id, uint32_t desc_id, int is_static);\n"
+                + "extern jfieldID kn_fid(JNIEnv *env, uint32_t slot, jclass cls, uint32_t name_id, uint32_t desc_id, int is_static);\n"
+                + "extern void kn_throw(JNIEnv *env, uint32_t cls_slot, uint32_t cls_name_id, const char *msg);\n"
+                + "extern jfloat kn_f(uint32_t bits);\n"
+                + "extern jdouble kn_d(uint64_t bits);\n"
+                + "extern jint kn_f2i(jfloat v);\n"
+                + "extern jlong kn_f2l(jfloat v);\n"
+                + "extern jint kn_d2i(jdouble v);\n"
+                + "extern jlong kn_d2l(jdouble v);\n"
+                + "extern jint kn_baload(JNIEnv *env, jobject arr, jint idx);\n"
+                + "extern void kn_bastore(JNIEnv *env, jobject arr, jint idx, jint val);\n"
+                + "extern jstring kn_intern(JNIEnv *env, jstring s);\n"
+                + "extern jstring kn_str_dec(JNIEnv *env, const jchar *enc, jsize len, uint64_t key, int intern_str);\n"
+                + "extern jobject kn_multianewarray_entry(JNIEnv *env, const char *desc, const jint *dims, int count);\n"
+                + "extern void kn_compact_frame(JNIEnv *env, jvalue *locals, const uint8_t *lref, int lcount, jvalue *stk, uint64_t smask, int scount);\n"
+                + "extern int kn_reg_batch(JNIEnv *env, jclass clazz, const uint32_t *name_ids, const uint32_t *desc_ids, void *const *fns, int count);\n"
+                + "#endif\n";
+    }
 
-        out.append("static jfloat kn_f(uint32_t bits) { jfloat v; memcpy(&v, &bits, sizeof(v)); return v; }\n")
-                .append("static jdouble kn_d(uint64_t bits) { jdouble v; memcpy(&v, &bits, sizeof(v)); return v; }\n")
-                .append("static jint kn_f2i(jfloat v) {\n")
+    private static String emitRuntimeSource(NativeMetaPool meta, RuntimeSlots s, boolean singleTu) {
+        String lk = singleTu ? "static " : "";
+        StringBuilder out = new StringBuilder(16384);
+        if (!singleTu) {
+            out.append("#include \"kn_runtime.h\"\n\n");
+        }
+        out.append(meta.emitC(singleTu));
+
+        out.append(lk).append("jfloat kn_f(uint32_t bits) { jfloat v; memcpy(&v, &bits, sizeof(v)); return v; }\n")
+                .append(lk).append("jdouble kn_d(uint64_t bits) { jdouble v; memcpy(&v, &bits, sizeof(v)); return v; }\n")
+                .append(lk).append("jint kn_f2i(jfloat v) {\n")
                 .append("    if (isnan(v)) return 0;\n")
                 .append("    if (v >= 2147483648.0f) return INT32_MAX;\n")
                 .append("    if (v <= -2147483648.0f) return INT32_MIN;\n")
                 .append("    return (jint)v;\n")
                 .append("}\n")
-                .append("static jlong kn_f2l(jfloat v) {\n")
+                .append(lk).append("jlong kn_f2l(jfloat v) {\n")
                 .append("    if (isnan(v)) return 0LL;\n")
                 .append("    if (v >= 9223372036854775808.0f) return INT64_MAX;\n")
                 .append("    if (v <= -9223372036854775808.0f) return INT64_MIN;\n")
                 .append("    return (jlong)v;\n")
                 .append("}\n")
-                .append("static jint kn_d2i(jdouble v) {\n")
+                .append(lk).append("jint kn_d2i(jdouble v) {\n")
                 .append("    if (isnan(v)) return 0;\n")
                 .append("    if (v >= 2147483647.0) return INT32_MAX;\n")
                 .append("    if (v <= -2147483648.0) return INT32_MIN;\n")
                 .append("    return (jint)v;\n")
                 .append("}\n")
-                .append("static jlong kn_d2l(jdouble v) {\n")
+                .append(lk).append("jlong kn_d2l(jdouble v) {\n")
                 .append("    if (isnan(v)) return 0LL;\n")
                 .append("    if (v >= 9223372036854775808.0) return INT64_MAX;\n")
                 .append("    if (v <= -9223372036854775808.0) return INT64_MIN;\n")
                 .append("    return (jlong)v;\n")
                 .append("}\n")
-                .append("static jint kn_baload(JNIEnv *env, jobject arr, jint idx) {\n")
-                .append("    jclass zcls = kn_cls(env, ").append(boolArrSlot).append("u, ").append(boolArrNameId).append("u);\n")
+                .append(lk).append("jint kn_baload(JNIEnv *env, jobject arr, jint idx) {\n")
+                .append("    jclass zcls = kn_cls(env, ").append(s.boolArrSlot).append("u, ").append(s.boolArrNameId).append("u);\n")
                 .append("    if ((*env)->ExceptionCheck(env)) return 0;\n")
                 .append("    if (zcls != NULL && (*env)->IsInstanceOf(env, arr, zcls)) {\n")
                 .append("        jboolean bv = 0;\n")
@@ -237,8 +383,8 @@ public final class Rewriter {
                 .append("    (*env)->GetByteArrayRegion(env, (jbyteArray)arr, idx, 1, &v);\n")
                 .append("    return (jint)v;\n")
                 .append("}\n")
-                .append("static void kn_bastore(JNIEnv *env, jobject arr, jint idx, jint val) {\n")
-                .append("    jclass zcls = kn_cls(env, ").append(boolArrSlot).append("u, ").append(boolArrNameId).append("u);\n")
+                .append(lk).append("void kn_bastore(JNIEnv *env, jobject arr, jint idx, jint val) {\n")
+                .append("    jclass zcls = kn_cls(env, ").append(s.boolArrSlot).append("u, ").append(s.boolArrNameId).append("u);\n")
                 .append("    if ((*env)->ExceptionCheck(env)) return;\n")
                 .append("    if (zcls != NULL && (*env)->IsInstanceOf(env, arr, zcls)) {\n")
                 .append("        jboolean bv = (jboolean)(val & 1);\n")
@@ -248,11 +394,23 @@ public final class Rewriter {
                 .append("    jbyte v = (jbyte)val;\n")
                 .append("    (*env)->SetByteArrayRegion(env, (jbyteArray)arr, idx, 1, &v);\n")
                 .append("}\n")
-                .append("static jstring kn_str_dec(JNIEnv *env, const jchar *enc, jsize len, uint64_t key) {\n")
+                .append(lk).append("jstring kn_intern(JNIEnv *env, jstring str) {\n")
+                .append("    if (str == NULL) return NULL;\n")
+                .append("    jclass sc = kn_cls(env, ").append(s.strSlot).append("u, ").append(s.strNameId).append("u);\n")
+                .append("    if (sc == NULL) return str;\n")
+                .append("    jmethodID im = kn_mid(env, ").append(s.internMidSlot).append("u, sc, ")
+                .append(s.internNameId).append("u, ").append(s.internDescId).append("u, 0);\n")
+                .append("    if (im == NULL) return str;\n")
+                .append("    jstring interned = (jstring)(*env)->CallObjectMethod(env, str, im);\n")
+                .append("    if ((*env)->ExceptionCheck(env)) { (*env)->DeleteLocalRef(env, str); return NULL; }\n")
+                .append("    (*env)->DeleteLocalRef(env, str);\n")
+                .append("    return interned;\n")
+                .append("}\n")
+                .append(lk).append("jstring kn_str_dec(JNIEnv *env, const jchar *enc, jsize len, uint64_t key, int intern_str) {\n")
                 .append("    jchar stack_buf[512];\n")
                 .append("    jchar *buf = (len <= 512) ? stack_buf : (jchar *)malloc((size_t)len * sizeof(jchar));\n")
                 .append("    if (buf == NULL) {\n")
-                .append("        kn_throw(env, ").append(oomSlot).append("u, ").append(oomNameId).append("u, \"\");\n")
+                .append("        kn_throw(env, ").append(s.oomSlot).append("u, ").append(s.oomNameId).append("u, \"\");\n")
                 .append("        return NULL;\n")
                 .append("    }\n")
                 .append("    for (jsize i = 0; i < len; i++) {\n")
@@ -262,7 +420,32 @@ public final class Rewriter {
                 .append("    jstring res = (*env)->NewString(env, buf, len);\n")
                 .append("    kn_wipe(buf, (size_t)len * sizeof(jchar));\n")
                 .append("    if (buf != stack_buf) free(buf);\n")
-                .append("    return res;\n")
+                .append("    return (intern_str && res != NULL) ? kn_intern(env, res) : res;\n")
+                .append("}\n")
+                .append(lk).append("void kn_compact_frame(JNIEnv *env, jvalue *locals, const uint8_t *lref, int lcount, jvalue *stk, uint64_t smask, int scount) {\n")
+                .append("    int live = 0;\n")
+                .append("    for (int i = 0; i < lcount; i++) if (lref[i] && locals[i].l != NULL) live++;\n")
+                .append("    for (int j = 0; j < scount; j++) if (((smask >> j) & 1ULL) && stk[j].l != NULL) live++;\n")
+                .append("    if (live == 0) {\n")
+                .append("        (*env)->PopLocalFrame(env, NULL);\n")
+                .append("        (*env)->PushLocalFrame(env, 128);\n")
+                .append("        return;\n")
+                .append("    }\n")
+                .append("    jclass oc = kn_cls(env, ").append(s.objSlot).append("u, ").append(s.objNameId).append("u);\n")
+                .append("    if (oc == NULL || (*env)->ExceptionCheck(env)) return;\n")
+                .append("    jobjectArray snap = (*env)->NewObjectArray(env, (jsize)live, oc, NULL);\n")
+                .append("    if (snap == NULL || (*env)->ExceptionCheck(env)) return;\n")
+                .append("    int idx = 0;\n")
+                .append("    for (int i = 0; i < lcount; i++) if (lref[i] && locals[i].l != NULL) (*env)->SetObjectArrayElement(env, snap, idx++, locals[i].l);\n")
+                .append("    for (int j = 0; j < scount; j++) if (((smask >> j) & 1ULL) && stk[j].l != NULL) (*env)->SetObjectArrayElement(env, snap, idx++, stk[j].l);\n")
+                .append("    jobjectArray gsnap = (jobjectArray)(*env)->NewGlobalRef(env, snap);\n")
+                .append("    if (gsnap == NULL) return;\n")
+                .append("    (*env)->PopLocalFrame(env, NULL);\n")
+                .append("    if ((*env)->PushLocalFrame(env, 128) < 0) { (*env)->DeleteGlobalRef(env, gsnap); return; }\n")
+                .append("    idx = 0;\n")
+                .append("    for (int i = 0; i < lcount; i++) if (lref[i] && locals[i].l != NULL) locals[i].l = (*env)->GetObjectArrayElement(env, gsnap, idx++);\n")
+                .append("    for (int j = 0; j < scount; j++) if (((smask >> j) & 1ULL) && stk[j].l != NULL) stk[j].l = (*env)->GetObjectArrayElement(env, gsnap, idx++);\n")
+                .append("    (*env)->DeleteGlobalRef(env, gsnap);\n")
                 .append("}\n")
                 .append("static jobject kn_multianewarray(JNIEnv *env, const char *desc, const jint *dims, int count) {\n")
                 .append("    jint len = dims[0];\n")
@@ -290,7 +473,7 @@ public final class Rewriter {
                 .append("                size_t copy_len = n - 2;\n")
                 .append("                char sbuf[512];\n")
                 .append("                char *nbuf = (copy_len + 1u <= sizeof(sbuf)) ? sbuf : (char *)malloc(copy_len + 1u);\n")
-                .append("                if (nbuf == NULL) { kn_throw(env, ").append(oomSlot).append("u, ").append(oomNameId).append("u, \"\"); return NULL; }\n")
+                .append("                if (nbuf == NULL) { kn_throw(env, ").append(s.oomSlot).append("u, ").append(s.oomNameId).append("u, \"\"); return NULL; }\n")
                 .append("                memcpy(nbuf, elem + 1, copy_len);\n")
                 .append("                nbuf[copy_len] = '\\0';\n")
                 .append("                jclass c = (*env)->FindClass(env, nbuf);\n")
@@ -316,10 +499,10 @@ public final class Rewriter {
                 .append("    }\n")
                 .append("    return (jobject)arr;\n")
                 .append("}\n")
-                .append("static jobject kn_multianewarray_entry(JNIEnv *env, const char *desc, const jint *dims, int count) {\n")
+                .append(lk).append("jobject kn_multianewarray_entry(JNIEnv *env, const char *desc, const jint *dims, int count) {\n")
                 .append("    for (int i = 0; i < count; i++) {\n")
                 .append("        if (dims[i] < 0) {\n")
-                .append("            kn_throw(env, ").append(naseSlot).append("u, ").append(naseNameId).append("u, \"\");\n")
+                .append("            kn_throw(env, ").append(s.naseSlot).append("u, ").append(s.naseNameId).append("u, \"\");\n")
                 .append("            return NULL;\n")
                 .append("        }\n")
                 .append("    }\n")
@@ -356,23 +539,85 @@ public final class Rewriter {
                 .append("}\n\n")
                 .append("JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM *vm, void *reserved) {\n")
                 .append("    (void)vm; (void)reserved;\n")
-                .append("    if (kn_native_debugger_present()) return JNI_ERR;\n")
+                .append("    int dbg = kn_native_debugger_present();\n")
+                .append("    if (dbg) return JNI_ERR;\n")
+                .append("    uint64_t rt = 0x").append(Long.toHexString(meta.runtimeXor()))
+                .append("ULL ^ ((uint64_t)(uint32_t)dbg * 0x9E3779B97F4A7C15ULL);\n")
+                .append("    kn_u64_store(&kn_rt_key, rt);\n")
+                .append("    kn_flow_mask = ").append(Integer.toUnsignedString(meta.flowMask())).append("u ^ (uint32_t)dbg;\n")
                 .append("    return JNI_VERSION_1_8;\n")
                 .append("}\n\n")
-                .append("static int kn_reg(JNIEnv *env, jclass clazz, uint32_t name_id, uint32_t desc_id, void *fn) {\n")
-                .append("    char nb[192], db[256]; size_t nl = 0, dl = 0;\n")
-                .append("    char *ns = kn_meta_dec(name_id, nb, sizeof(nb), &nl);\n")
-                .append("    char *ds = kn_meta_dec(desc_id, db, sizeof(db), &dl);\n")
-                .append("    int ok = 0;\n")
-                .append("    if (ns != NULL && ds != NULL) {\n")
-                .append("        JNINativeMethod m;\n")
-                .append("        m.name = ns; m.signature = ds; m.fnPtr = fn;\n")
-                .append("        ok = ((*env)->RegisterNatives(env, clazz, &m, 1) == 0);\n")
+                .append("JNIEXPORT void JNICALL JNI_OnUnload(JavaVM *vm, void *reserved) {\n")
+                .append("    (void)reserved;\n")
+                .append("    JNIEnv *env = NULL;\n")
+                .append("    if (vm != NULL && (*vm)->GetEnv(vm, (void **)&env, JNI_VERSION_1_8) == JNI_OK) {\n")
+                .append("        kn_meta_unload(env);\n")
                 .append("    }\n")
-                .append("    kn_meta_free(ns, nb, nl);\n")
-                .append("    kn_meta_free(ds, db, dl);\n")
+                .append("}\n\n")
+                .append(lk).append("int kn_reg_batch(JNIEnv *env, jclass clazz, const uint32_t *name_ids, const uint32_t *desc_ids, void *const *fns, int count) {\n")
+                .append("    if (count <= 0) return 1;\n")
+                .append("    JNINativeMethod *ms = (JNINativeMethod *)calloc((size_t)count, sizeof(JNINativeMethod));\n")
+                .append("    size_t *nlens = (size_t *)calloc((size_t)count, sizeof(size_t));\n")
+                .append("    size_t *dlens = (size_t *)calloc((size_t)count, sizeof(size_t));\n")
+                .append("    if (ms == NULL || nlens == NULL || dlens == NULL) { free(ms); free(nlens); free(dlens); return 0; }\n")
+                .append("    int decoded = 0;\n")
+                .append("    for (int i = 0; i < count; i++) {\n")
+                .append("        ms[i].name = kn_meta_dec(name_ids[i], NULL, 0, &nlens[i]);\n")
+                .append("        ms[i].signature = kn_meta_dec(desc_ids[i], NULL, 0, &dlens[i]);\n")
+                .append("        ms[i].fnPtr = fns[i];\n")
+                .append("        if (ms[i].name == NULL || ms[i].signature == NULL) break;\n")
+                .append("        decoded++;\n")
+                .append("    }\n")
+                .append("    int ok = (decoded == count) && ((*env)->RegisterNatives(env, clazz, ms, count) == 0);\n")
+                .append("    for (int i = 0; i < count; i++) {\n")
+                .append("        if (ms[i].name != NULL) kn_meta_free(ms[i].name, NULL, nlens[i]);\n")
+                .append("        if (ms[i].signature != NULL) kn_meta_free(ms[i].signature, NULL, dlens[i]);\n")
+                .append("    }\n")
+                .append("    free(ms); free(nlens); free(dlens);\n")
                 .append("    return ok;\n")
                 .append("}\n\n");
+        return out.toString();
+    }
+
+    private static void emitBatchedLoader(
+            StringBuilder out,
+            ClassUnit unit,
+            String loaderMethodName,
+            List<int[]> regMetaIds,
+            int startCursor
+    ) {
+        int n = unit.registrations.size();
+        out.append("JNIEXPORT void JNICALL ")
+                .append(CType.loaderSymbol(unit.internalName, loaderMethodName))
+                .append("(JNIEnv *env, jclass clazz) {\n");
+        if (n > 0) {
+            out.append("    static const uint32_t nids[").append(n).append("] = {");
+            for (int i = 0; i < n; i++) {
+                if (i > 0) out.append(',');
+                out.append(regMetaIds.get(startCursor + i)[0]).append('u');
+            }
+            out.append("};\n    static const uint32_t dids[").append(n).append("] = {");
+            for (int i = 0; i < n; i++) {
+                if (i > 0) out.append(',');
+                out.append(regMetaIds.get(startCursor + i)[1]).append('u');
+            }
+            out.append("};\n    void *fns[").append(n).append("] = {");
+            for (int i = 0; i < n; i++) {
+                if (i > 0) out.append(',');
+                out.append("(void *)&").append(unit.registrations.get(i).functionName);
+            }
+            out.append("};\n    kn_reg_batch(env, clazz, nids, dids, fns, ").append(n).append(");\n");
+        }
+        out.append("}\n\n");
+    }
+
+    public static String emitSource(
+            List<ClassUnit> units, NativeMetaPool meta, String loaderMethodName, Options options
+    ) {
+        RuntimeSlots slots = reserveRuntimeSlots(meta, units);
+        StringBuilder out = new StringBuilder(65536);
+        out.append(emitIncludes(options));
+        out.append(emitRuntimeSource(meta, slots, true));
 
         for (ClassUnit unit : units) {
             for (ClassNativizer.Registration reg : unit.registrations) {
@@ -382,15 +627,8 @@ public final class Rewriter {
 
         int regCursor = 0;
         for (ClassUnit unit : units) {
-            out.append("JNIEXPORT void JNICALL ")
-                    .append(CType.loaderSymbol(unit.internalName, loaderMethodName))
-                    .append("(JNIEnv *env, jclass clazz) {\n");
-            for (ClassNativizer.Registration reg : unit.registrations) {
-                int[] ids = regMetaIds.get(regCursor++);
-                out.append("    if (!kn_reg(env, clazz, ").append(ids[0]).append("u, ").append(ids[1])
-                        .append("u, (void *) &").append(reg.functionName).append(")) return;\n");
-            }
-            out.append("}\n\n");
+            emitBatchedLoader(out, unit, loaderMethodName, slots.regMetaIds, regCursor);
+            regCursor += unit.registrations.size();
         }
         return out.toString();
     }
