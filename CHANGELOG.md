@@ -1,5 +1,13 @@
 # Changelog
 
+## v1.1.0
+
+### Added
+- **Native `StringConcatFactory` (`invokedynamic`) transpilation**: Translates Java 9–25 `makeConcatWithConstants` and `makeConcat` string concatenations directly into C11 JNI `StringBuilder` sequences with rolling-XOR encryption on recipe string fragments (`stringObf=true`).
+- **`MULTIANEWARRAY` support**: Added recursive C11 `kn_multianewarray` helper for multidimensional primitive and object arrays (`new int[3][4]`, `new String[2][2]`, etc.).
+- **Zero-config CLI mode & `--init`**: Running `java -jar kiwi-native-1.1.0.jar input.jar output.jar` now compiles directly for the host platform with all protections enabled; `--init [config.xml]` scaffolds a host-targeted config file.
+- **Hidden symbol visibility**: Passes `-fvisibility=hidden` on GCC, Clang, and Zig builds so only required `JNIEXPORT` `$kiwiLoader` entrypoints are exported.
+
 ## v1.0.0
 
 - Initial **Kiwi Native** (`dev.kxwie.studios:kiwi-native`) release targeting JDK 17+ (built with Maven Wrapper and ASM 9.9.1).

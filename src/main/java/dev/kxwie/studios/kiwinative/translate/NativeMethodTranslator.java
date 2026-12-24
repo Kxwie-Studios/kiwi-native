@@ -11,12 +11,14 @@ import org.objectweb.asm.tree.AbstractInsnNode;
 import org.objectweb.asm.tree.FieldInsnNode;
 import org.objectweb.asm.tree.IincInsnNode;
 import org.objectweb.asm.tree.IntInsnNode;
+import org.objectweb.asm.tree.InvokeDynamicInsnNode;
 import org.objectweb.asm.tree.JumpInsnNode;
 import org.objectweb.asm.tree.LabelNode;
 import org.objectweb.asm.tree.LdcInsnNode;
 import org.objectweb.asm.tree.LookupSwitchInsnNode;
 import org.objectweb.asm.tree.MethodInsnNode;
 import org.objectweb.asm.tree.MethodNode;
+import org.objectweb.asm.tree.MultiANewArrayInsnNode;
 import org.objectweb.asm.tree.TableSwitchInsnNode;
 import org.objectweb.asm.tree.TryCatchBlockNode;
 import org.objectweb.asm.tree.TypeInsnNode;
@@ -81,9 +83,12 @@ public final class NativeMethodTranslator {
             switch (opcode) {
                 case Opcodes.JSR:
                 case Opcodes.RET:
-                case Opcodes.INVOKEDYNAMIC:
-                case Opcodes.MULTIANEWARRAY:
                     return false;
+                case Opcodes.INVOKEDYNAMIC:
+                    if (!isSupportedStringConcat((InvokeDynamicInsnNode) node)) {
+                        return false;
+                    }
+                    break;
                 case Opcodes.LDC: {
                     Object constant = ((LdcInsnNode) node).cst;
                     if (!(constant instanceof Integer || constant instanceof Long
@@ -302,9 +307,11 @@ public final class NativeMethodTranslator {
             case Opcodes.INVOKESPECIAL:
             case Opcodes.INVOKESTATIC:
             case Opcodes.INVOKEINTERFACE:
+            case Opcodes.INVOKEDYNAMIC:
             case Opcodes.NEW:
             case Opcodes.NEWARRAY:
             case Opcodes.ANEWARRAY:
+            case Opcodes.MULTIANEWARRAY:
             case Opcodes.ARRAYLENGTH:
             case Opcodes.IALOAD:
             case Opcodes.LALOAD:
@@ -731,6 +738,9 @@ public final class NativeMethodTranslator {
             case Opcodes.INVOKEINTERFACE:
                 this.emitInvoke((MethodInsnNode) node, opcode, before, after, index);
                 return;
+            case Opcodes.INVOKEDYNAMIC:
+                this.emitStringConcat((InvokeDynamicInsnNode) node, before, after);
+                return;
             case Opcodes.NEW:
                 this.line("{ jclass _c = " + findClass(((TypeInsnNode) node).desc)
                         + "; if (_c != NULL) { stack[" + (after - 1) + "].l = (*env)->AllocObject(env, _c); (*env)->DeleteLocalRef(env, _c); } }");
@@ -743,6 +753,9 @@ public final class NativeMethodTranslator {
                 this.line("{ jclass _c = " + findClass(((TypeInsnNode) node).desc)
                         + "; if (_c != NULL) { stack[" + (after - 1) + "].l = (*env)->NewObjectArray(env, stack["
                         + (before - 1) + "].i, _c, NULL); (*env)->DeleteLocalRef(env, _c); } }");
+                return;
+            case Opcodes.MULTIANEWARRAY:
+                this.emitMultiANewArray((MultiANewArrayInsnNode) node, before, after);
                 return;
             case Opcodes.CHECKCAST:
                 this.emitCheckCast((TypeInsnNode) node, before, index);
@@ -866,6 +879,172 @@ public final class NativeMethodTranslator {
             default:
                 return;
         }
+    }
+
+    private static boolean isSupportedStringConcat(InvokeDynamicInsnNode indy) {
+        if (indy == null || indy.bsm == null) {
+            return false;
+        }
+        if (!"java/lang/invoke/StringConcatFactory".equals(indy.bsm.getOwner())) {
+            return false;
+        }
+        if ("makeConcat".equals(indy.bsm.getName())) {
+            return true;
+        }
+        return "makeConcatWithConstants".equals(indy.bsm.getName())
+                && indy.bsmArgs != null
+                && indy.bsmArgs.length >= 1
+                && indy.bsmArgs[0] instanceof String;
+    }
+
+    private void emitMultiANewArray(MultiANewArrayInsnNode node, int before, int after) {
+        int dims = node.dims;
+        int base = before - dims;
+        StringBuilder sb = new StringBuilder(160);
+        sb.append("{ jint _dims[").append(dims).append("] = {");
+        for (int i = 0; i < dims; i++) {
+            if (i > 0) sb.append(", ");
+            sb.append("stack[").append(base + i).append("].i");
+        }
+        sb.append("}; stack[").append(after - 1).append("].l = kn_multianewarray(env, \"")
+                .append(escape(node.desc)).append("\", _dims, ").append(dims).append("); }");
+        this.line(sb.toString());
+    }
+
+    private void emitStringConcat(InvokeDynamicInsnNode indy, int before, int after) {
+        Type[] argTypes = Type.getArgumentTypes(indy.desc);
+        int base = before - argTypes.length;
+        this.out.append("    {\n");
+        this.out.append("        jclass _sbc = (*env)->FindClass(env, \"java/lang/StringBuilder\");\n");
+        this.out.append("        jobject _sb = NULL;\n");
+        this.out.append("        if (_sbc != NULL) {\n");
+        this.out.append("            jmethodID _init = (*env)->GetMethodID(env, _sbc, \"<init>\", \"()V\");\n");
+        this.out.append("            if (_init != NULL) _sb = (*env)->NewObject(env, _sbc, _init);\n");
+        this.out.append("        }\n");
+        this.out.append("        if (_sb != NULL && !(*env)->ExceptionCheck(env)) {\n");
+        this.out.append("            do {\n");
+
+        if ("makeConcat".equals(indy.bsm.getName())) {
+            for (int i = 0; i < argTypes.length; i++) {
+                this.emitAppendDynamicArg(argTypes[i], base + i);
+            }
+        } else {
+            String recipe = (String) indy.bsmArgs[0];
+            StringBuilder literal = new StringBuilder();
+            int dynIdx = 0;
+            int constIdx = 1;
+            for (int i = 0; i < recipe.length(); i++) {
+                char c = recipe.charAt(i);
+                if (c == '\u0001') {
+                    if (literal.length() > 0) {
+                        this.emitAppendLiteralString(literal.toString());
+                        literal.setLength(0);
+                    }
+                    if (dynIdx < argTypes.length) {
+                        this.emitAppendDynamicArg(argTypes[dynIdx], base + dynIdx);
+                        dynIdx++;
+                    }
+                } else if (c == '\u0002') {
+                    if (literal.length() > 0) {
+                        this.emitAppendLiteralString(literal.toString());
+                        literal.setLength(0);
+                    }
+                    if (constIdx < indy.bsmArgs.length) {
+                        this.emitAppendLiteralString(String.valueOf(indy.bsmArgs[constIdx++]));
+                    }
+                } else {
+                    literal.append(c);
+                }
+            }
+            if (literal.length() > 0) {
+                this.emitAppendLiteralString(literal.toString());
+            }
+        }
+
+        this.out.append("                jmethodID _ts = (*env)->GetMethodID(env, _sbc, \"toString\", \"()Ljava/lang/String;\");\n");
+        this.out.append("                if (_ts != NULL) stack[").append(after - 1).append("].l = (*env)->CallObjectMethod(env, _sb, _ts);\n");
+        this.out.append("            } while (0);\n");
+        this.out.append("        }\n");
+        this.out.append("        if (_sb != NULL) (*env)->DeleteLocalRef(env, _sb);\n");
+        this.out.append("        if (_sbc != NULL) (*env)->DeleteLocalRef(env, _sbc);\n");
+        this.out.append("    }\n");
+    }
+
+    private void emitAppendLiteralString(String value) {
+        if (value.isEmpty()) {
+            return;
+        }
+        int seed = ((value.hashCode() ^ (++this.stringSeedCounter * 0x9E37)) & 0xFFFF) | 1;
+        int mult = (((this.stringSeedCounter * 131) ^ 0x45D9) & 0xFFFF) | 1;
+        this.out.append("                { static const jchar _cs[").append(value.length()).append("] = {");
+        for (int i = 0; i < value.length(); i++) {
+            if (i > 0) this.out.append(',');
+            int ch = value.charAt(i);
+            if (this.options.isStringObfuscationEnabled()) {
+                ch = (ch ^ ((seed + i * mult) & 0xFFFF)) & 0xFFFF;
+            }
+            this.out.append(ch);
+        }
+        this.out.append("};\n");
+        if (this.options.isStringObfuscationEnabled()) {
+            this.out.append("                  jstring _frag = kn_str_dec(env, _cs, ").append(value.length())
+                    .append(", ").append(seed).append("u, ").append(mult).append("u);\n");
+        } else {
+            this.out.append("                  jstring _frag = (*env)->NewString(env, _cs, ").append(value.length()).append(");\n");
+        }
+        this.out.append("                  jmethodID _ap = (*env)->GetMethodID(env, _sbc, \"append\", \"(Ljava/lang/String;)Ljava/lang/StringBuilder;\");\n");
+        this.out.append("                  jobject _r = (_ap != NULL) ? (*env)->CallObjectMethod(env, _sb, _ap, _frag) : NULL;\n");
+        this.out.append("                  if (_r != NULL) (*env)->DeleteLocalRef(env, _r);\n");
+        this.out.append("                  if (_frag != NULL) (*env)->DeleteLocalRef(env, _frag);\n");
+        this.out.append("                  if ((*env)->ExceptionCheck(env)) break; }\n");
+    }
+
+    private void emitAppendDynamicArg(Type type, int slotIndex) {
+        String desc = type.getDescriptor();
+        String appendDesc;
+        String argExpr;
+        switch (desc.charAt(0)) {
+            case 'Z':
+                appendDesc = "(Z)Ljava/lang/StringBuilder;";
+                argExpr = "(jboolean)(stack[" + slotIndex + "].i & 1)";
+                break;
+            case 'C':
+                appendDesc = "(C)Ljava/lang/StringBuilder;";
+                argExpr = "(jchar) stack[" + slotIndex + "].i";
+                break;
+            case 'B':
+            case 'S':
+            case 'I':
+                appendDesc = "(I)Ljava/lang/StringBuilder;";
+                argExpr = "stack[" + slotIndex + "].i";
+                break;
+            case 'J':
+                appendDesc = "(J)Ljava/lang/StringBuilder;";
+                argExpr = "stack[" + slotIndex + "].j";
+                break;
+            case 'F':
+                appendDesc = "(F)Ljava/lang/StringBuilder;";
+                argExpr = "stack[" + slotIndex + "].f";
+                break;
+            case 'D':
+                appendDesc = "(D)Ljava/lang/StringBuilder;";
+                argExpr = "stack[" + slotIndex + "].d";
+                break;
+            default:
+                if ("Ljava/lang/String;".equals(desc)) {
+                    appendDesc = "(Ljava/lang/String;)Ljava/lang/StringBuilder;";
+                } else {
+                    appendDesc = "(Ljava/lang/Object;)Ljava/lang/StringBuilder;";
+                }
+                argExpr = "stack[" + slotIndex + "].l";
+                break;
+        }
+        this.out.append("                { jmethodID _ap = (*env)->GetMethodID(env, _sbc, \"append\", \"")
+                .append(appendDesc).append("\");\n")
+                .append("                  jobject _r = (_ap != NULL) ? (*env)->CallObjectMethod(env, _sb, _ap, ")
+                .append(argExpr).append(") : NULL;\n")
+                .append("                  if (_r != NULL) (*env)->DeleteLocalRef(env, _r);\n")
+                .append("                  if ((*env)->ExceptionCheck(env)) break; }\n");
     }
 
     private void emitInvoke(MethodInsnNode node, int opcode, int before, int after, int index) {

@@ -10,6 +10,7 @@ import org.objectweb.asm.Opcodes;
 import org.objectweb.asm.Type;
 import org.objectweb.asm.tree.AbstractInsnNode;
 import org.objectweb.asm.tree.FieldInsnNode;
+import org.objectweb.asm.tree.InvokeDynamicInsnNode;
 import org.objectweb.asm.tree.JumpInsnNode;
 import org.objectweb.asm.tree.LabelNode;
 import org.objectweb.asm.tree.LdcInsnNode;
@@ -468,6 +469,16 @@ public final class StackFlow {
                 int args = Type.getArgumentTypes(call.desc).length + (op == Opcodes.INVOKESTATIC ? 0 : 1);
                 pop(s, args);
                 Type ret = Type.getReturnType(call.desc);
+                if (ret.getSort() != Type.VOID) {
+                    s.add(ret.getSize());
+                }
+                break;
+            }
+            case Opcodes.INVOKEDYNAMIC: {
+                InvokeDynamicInsnNode indy = (InvokeDynamicInsnNode) node;
+                int args = Type.getArgumentTypes(indy.desc).length;
+                pop(s, args);
+                Type ret = Type.getReturnType(indy.desc);
                 if (ret.getSort() != Type.VOID) {
                     s.add(ret.getSize());
                 }

@@ -274,6 +274,16 @@ class KiwiNativeTest {
         Path cliOut = tempDir.resolve("fixture-cli.jar");
         assertEquals(0, KiwiNativeMain.run(new String[]{inputJar.toString(), cliOut.toString(), cliXml.toString()}));
         assertEquals(baseline.get("strings"), runFixtureSuite(cliOut).get("strings"));
+        assertEquals(baseline.get("concat"), runFixtureSuite(cliOut).get("concat"));
+        assertEquals(baseline.get("multiArr"), runFixtureSuite(cliOut).get("multiArr"));
+
+        Path initCfg = tempDir.resolve("generated-config.xml");
+        assertEquals(0, KiwiNativeMain.run(new String[]{"--init", initCfg.toString()}));
+        assertTrue(Files.isRegularFile(initCfg));
+
+        Path zeroCfgOut = tempDir.resolve("fixture-zero-cfg.jar");
+        assertEquals(0, KiwiNativeMain.run(new String[]{inputJar.toString(), zeroCfgOut.toString()}));
+        assertEquals(baseline.get("concat"), runFixtureSuite(zeroCfgOut).get("concat"));
     }
 
     @Test
@@ -311,13 +321,16 @@ class KiwiNativeTest {
                     new ClassReader(jar.getInputStream(entry).readAllBytes()).accept(cn, 0);
                     int nativeMethods = 0;
                     for (MethodNode mn : cn.methods) {
-                        if ("intEdgeCases".equals(mn.name) || "booleanAndByteArrays".equals(mn.name)) {
+                        if ("intEdgeCases".equals(mn.name)
+                                || "booleanAndByteArrays".equals(mn.name)
+                                || "stringConcatIndy".equals(mn.name)
+                                || "multiDimArrays".equals(mn.name)) {
                             assertTrue((mn.access & Opcodes.ACC_NATIVE) != 0, mn.name + " should be native");
                             assertEquals(0, mn.instructions.size(), mn.name + " should have empty bytecode");
                             nativeMethods++;
                         }
                     }
-                    assertEquals(2, nativeMethods);
+                    assertEquals(4, nativeMethods);
                     fixtureNativeChecked = true;
                 } else if ("fixture/ExcludedHelper.class".equals(name)) {
                     ClassNode cn = new ClassNode();
@@ -583,6 +596,25 @@ class KiwiNativeTest {
                         return int.class.getName() + "|" + String[].class.getName() + "|" + ExcludedHelper.tag(7);
                     }
 
+                    public static String stringConcatIndy(String tag, int a, long b, boolean ok, char ch, double d) {
+                        return "KIWI_SECRET_TOKEN_7741:" + tag + "=" + a + "/" + b + "/" + ok + "/" + ch + "/" + d;
+                    }
+
+                    public static int multiDimArrays() {
+                        int[][] grid = new int[3][4];
+                        int sum = 0;
+                        for (int r = 0; r < 3; r++) {
+                            for (int c = 0; c < 4; c++) {
+                                grid[r][c] = (r + 1) * 10 + c;
+                                sum += grid[r][c];
+                            }
+                        }
+                        String[][] labels = new String[2][2];
+                        labels[0][1] = "ok";
+                        labels[1][0] = "go";
+                        return sum + labels[0][1].length() + labels[1][0].length();
+                    }
+
                     public static Map<String, Object> runAll() {
                         Map<String, Object> out = new LinkedHashMap<>();
                         out.put("intEdge", intEdgeCases());
@@ -599,6 +631,8 @@ class KiwiNativeTest {
                         out.put("switchRec", switchAndRecursion(6) + switchAndRecursion(100));
                         out.put("enumSync", enumIdentityAndObjects());
                         out.put("clsExcl", classLiteralAndExcluded());
+                        out.put("concat", stringConcatIndy("run", 42, 9999999999L, true, 'K', 2.5));
+                        out.put("multiArr", multiDimArrays());
                         return out;
                     }
                 }

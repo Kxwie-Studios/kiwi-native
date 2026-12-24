@@ -1,10 +1,14 @@
 package dev.kxwie.studios.kiwinative;
 
 import dev.kxwie.studios.kiwinative.pipeline.Config;
+import dev.kxwie.studios.kiwinative.pipeline.MethodMatcher;
 import dev.kxwie.studios.kiwinative.pipeline.NativeCompiler;
+import dev.kxwie.studios.kiwinative.pipeline.Options;
 import dev.kxwie.studios.kiwinative.pipeline.Rewriter;
 import dev.kxwie.studios.kiwinative.util.Log;
+import dev.kxwie.studios.kiwinative.util.Platform;
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
@@ -13,7 +17,9 @@ import java.util.List;
 
 public final class KiwiNativeMain {
     private static final String USAGE =
-            "Usage: java -jar kiwi-native-1.0.0.jar <input.jar> <output.jar> <config.xml> [--compiler=<path>] [-debug]";
+            "Usage:\n"
+            + "  java -jar kiwi-native-1.1.0.jar <input.jar> <output.jar> [config.xml] [--compiler=<path>] [-debug]\n"
+            + "  java -jar kiwi-native-1.1.0.jar --init [config.xml]";
 
     private KiwiNativeMain() {
     }
@@ -34,6 +40,7 @@ public final class KiwiNativeMain {
         List<String> positional = new ArrayList<>();
         Path explicitCompiler = null;
         boolean debug = false;
+        boolean initConfig = false;
 
         for (String arg : args) {
             if ("-h".equals(arg) || "--help".equals(arg)) {
@@ -45,7 +52,9 @@ public final class KiwiNativeMain {
                 System.out.println(KiwiNativeInfo.banner());
                 return 0;
             }
-            if ("-debug".equals(arg) || "--debug".equals(arg)) {
+            if ("--init".equals(arg)) {
+                initConfig = true;
+            } else if ("-debug".equals(arg) || "--debug".equals(arg)) {
                 debug = true;
             } else if (arg.startsWith("--compiler=")) {
                 explicitCompiler = Paths.get(arg.substring("--compiler=".length()));
@@ -58,8 +67,13 @@ public final class KiwiNativeMain {
             }
         }
 
-        if (positional.size() != 3) {
-            Log.error("Expected 3 positional arguments (<input.jar> <output.jar> <config.xml>).");
+        if (initConfig) {
+            Path target = positional.isEmpty() ? Paths.get("config.xml") : Paths.get(positional.get(0));
+            return writeDefaultConfig(target);
+        }
+
+        if (positional.size() < 2 || positional.size() > 3) {
+            Log.error("Expected <input.jar> <output.jar> [config.xml].");
             System.err.println(USAGE);
             return 2;
         }
@@ -69,13 +83,15 @@ public final class KiwiNativeMain {
 
         Path input = Paths.get(positional.get(0)).toAbsolutePath().normalize();
         Path output = Paths.get(positional.get(1)).toAbsolutePath().normalize();
-        Path configPath = Paths.get(positional.get(2)).toAbsolutePath().normalize();
+        Path configPath = positional.size() == 3
+                ? Paths.get(positional.get(2)).toAbsolutePath().normalize()
+                : null;
 
         if (!Files.isRegularFile(input) || !Files.isReadable(input)) {
             Log.error("Input JAR is not readable: " + input);
             return 1;
         }
-        if (!Files.isRegularFile(configPath) || !Files.isReadable(configPath)) {
+        if (configPath != null && (!Files.isRegularFile(configPath) || !Files.isReadable(configPath))) {
             Log.error("Configuration file is not readable: " + configPath);
             return 1;
         }
@@ -92,7 +108,16 @@ public final class KiwiNativeMain {
 
         try {
             Log.info("Compiler: " + compiler);
-            Config config = Config.load(configPath);
+            Config config = configPath != null
+                    ? Config.load(configPath)
+                    : new Config(
+                            new Options(),
+                            List.of(Platform.currentHost()),
+                            null,
+                            null,
+                            List.of(new MethodMatcher(".*", ".*", ".*")),
+                            List.of()
+                    );
             backupExisting(output);
             Rewriter.RewriteSummary summary = Rewriter.rewrite(input, output, config, compiler);
             Log.info("Completed: " + summary.nativizedMethods + " method(s) in "
@@ -103,6 +128,47 @@ public final class KiwiNativeMain {
             if (debug) {
                 failure.printStackTrace(System.err);
             }
+            return 1;
+        }
+    }
+
+    private static int writeDefaultConfig(Path target) {
+        String xml = "<kiwi-native>\n"
+                + "    <options>\n"
+                + "        <stringObf>true</stringObf>\n"
+                + "        <flowObf>true</flowObf>\n"
+                + "        <nativeIntegrity>true</nativeIntegrity>\n"
+                + "        <antiDebug>true</antiDebug>\n"
+                + "        <fastCompile>false</fastCompile>\n"
+                + "    </options>\n"
+                + "    <targets>\n"
+                + "        <target>" + Platform.currentHost().name() + "</target>\n"
+                + "    </targets>\n"
+                + "    <include>\n"
+                + "        <match>\n"
+                + "            <className>.*</className>\n"
+                + "            <methodName>.*</methodName>\n"
+                + "            <methodDesc>.*</methodDesc>\n"
+                + "        </match>\n"
+                + "    </include>\n"
+                + "    <exclude>\n"
+                + "        <match>\n"
+                + "            <className>.*\\$.*</className>\n"
+                + "            <methodName>.*</methodName>\n"
+                + "            <methodDesc>.*</methodDesc>\n"
+                + "        </match>\n"
+                + "    </exclude>\n"
+                + "</kiwi-native>\n";
+        try {
+            Path parent = target.toAbsolutePath().normalize().getParent();
+            if (parent != null) {
+                Files.createDirectories(parent);
+            }
+            Files.writeString(target, xml, StandardCharsets.UTF_8);
+            Log.info("Wrote default configuration to " + target.toAbsolutePath().normalize());
+            return 0;
+        } catch (IOException e) {
+            Log.error("Failed to write configuration: " + e.getMessage());
             return 1;
         }
     }

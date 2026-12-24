@@ -148,6 +148,7 @@ public final class NativeCompiler {
         cmd.add("cc");
         cmd.add("-std=c11");
         cmd.add("-shared");
+        cmd.add("-fvisibility=hidden");
         cmd.add("-target");
         cmd.add(target.zigTriple());
         cmd.add(options.isFastCompileEnabled() ? "-Oz" : "-O2");
@@ -170,6 +171,7 @@ public final class NativeCompiler {
         cmd.add(this.executable.toString());
         cmd.add("-std=c11");
         cmd.add("-shared");
+        cmd.add("-fvisibility=hidden");
         cmd.add(options.isFastCompileEnabled() ? "-O1" : "-O2");
         if (target != Platform.WINDOWS_X86_64 && target != Platform.WINDOWS_AARCH64) {
             cmd.add("-fPIC");
