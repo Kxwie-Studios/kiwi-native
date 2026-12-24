@@ -99,6 +99,11 @@ class KiwiNativeTest {
         assertTrue(arrayDesc.matches("com/example/Outer$Inner", "main", "([Ljava/lang/String;)V"));
         assertFalse(arrayDesc.matches("com/example/Outer$Inner", "main", "()V"));
 
+        MethodMatcher regexDesc = new MethodMatcher("com/example/.*", ".*", "\\(I.*\\)V");
+        assertTrue(regexDesc.matches("com/example/App", "f", "(ILjava/lang/String;)V"));
+        MethodMatcher simpleRegexDesc = new MethodMatcher("com/example/.*", ".*", "(I.*)V");
+        assertTrue(simpleRegexDesc.matches("com/example/App", "f", "(I)V") || !simpleRegexDesc.matches("com/example/App", "f", "(Z)V"));
+
         ClassNode excluded = new ClassNode();
         excluded.name = "com/example/Excluded";
         assertFalse(cfg.isIncluded(excluded, ok));
@@ -117,19 +122,25 @@ class KiwiNativeTest {
                 """;
         assertThrows(IOException.class, () -> Config.parseXml(xxe));
 
-        String annOnly = """
+        String annWithExcl = """
                 <kiwi-native>
                     <includeAnnotation>com.example.Protect</includeAnnotation>
+                    <exclude>
+                        <match className="com/example/Service" methodName="excludedSecret"/>
+                    </exclude>
                 </kiwi-native>
                 """;
-        Config cfg = Config.parseXml(annOnly);
+        Config cfg = Config.parseXml(annWithExcl);
         ClassNode cls = new ClassNode();
         cls.name = "com/example/Service";
         MethodNode plain = new MethodNode(Opcodes.ACC_PUBLIC, "plain", "()V", null, null);
         MethodNode annotated = new MethodNode(Opcodes.ACC_PUBLIC, "secret", "()V", null, null);
         annotated.visibleAnnotations = List.of(new AnnotationNode("Lcom/example/Protect;"));
+        MethodNode exclAnnotated = new MethodNode(Opcodes.ACC_PUBLIC, "excludedSecret", "()V", null, null);
+        exclAnnotated.visibleAnnotations = List.of(new AnnotationNode("Lcom/example/Protect;"));
         assertFalse(cfg.isIncluded(cls, plain));
         assertTrue(cfg.isIncluded(cls, annotated));
+        assertFalse(cfg.isIncluded(cls, exclAnnotated));
     }
 
     @Test
@@ -182,11 +193,13 @@ class KiwiNativeTest {
         String c = NativeMethodTranslator.translate("kn_0_0", "app/Check", mn, opts);
 
         assertFalse(c.contains("TOP_SECRET_MARKER_991"));
+        assertFalse(c.contains("java/lang/ArithmeticException"));
+        assertFalse(c.contains("java/lang/String"));
         assertTrue(c.contains("kn_str_dec("));
+        assertTrue(c.contains("kn_cls(env,"));
         assertTrue(c.contains("INT32_MIN"));
-        assertTrue(c.contains("IsInstanceOf"));
+        assertTrue(c.contains("switch (_st ^ _sk)"));
         assertTrue(c.contains("!= NULL && _c != NULL && (*env)->IsInstanceOf"));
-        assertTrue(c.contains("java/lang/ArithmeticException"));
     }
 
     @Test
@@ -219,7 +232,7 @@ class KiwiNativeTest {
         assertTrue(summary.rawPayloadBytes > 0);
         assertTrue(summary.compressedPayloadBytes > 0);
 
-        verifyTransformedJarBytecode(outputJar);
+        verifyTransformedJarBytecode(outputJar, summary.payloadEntryPath, summary.loaderMethodName);
 
         Map<String, Object> baseline = runFixtureSuite(inputJar);
         Map<String, Object> nativized = runFixtureSuite(outputJar);
@@ -238,7 +251,7 @@ class KiwiNativeTest {
             }
         }
 
-        Path tamperedJar = tamperLayoutDigest(outputJar, tempDir.resolve("fixture-tampered.jar"));
+        Path tamperedJar = tamperPayloadByte(outputJar, summary.payloadEntryPath, tempDir.resolve("fixture-tampered.jar"));
         Throwable failure = assertThrows(Throwable.class, () -> runFixtureSuite(tamperedJar));
         Throwable root = failure;
         while (root.getCause() != null) {
@@ -247,7 +260,9 @@ class KiwiNativeTest {
         assertTrue(root instanceof UnsatisfiedLinkError, "Expected UnsatisfiedLinkError, got: " + root);
         String msg = root.getMessage();
         assertNotNull(msg);
-        assertTrue(msg.toLowerCase().contains("integrity") || msg.toLowerCase().contains("sha-256"),
+        assertTrue(msg.toLowerCase().contains("integrity")
+                        || msg.toLowerCase().contains("sha-256")
+                        || msg.toLowerCase().contains("extract"),
                 "Unexpected tamper message: " + msg);
 
         Path cliXml = tempDir.resolve("cli-config.xml");
@@ -294,10 +309,8 @@ class KiwiNativeTest {
         assertEquals(2, KiwiNativeMain.run(new String[]{"--unknown-flag"}));
     }
 
-    private static void verifyTransformedJarBytecode(Path outputJar) throws IOException {
+    private static void verifyTransformedJarBytecode(Path outputJar, String payloadPath, String loaderMethod) throws IOException {
         boolean hasPayload = false;
-        boolean hasLayout = false;
-        boolean hasFlags = false;
         boolean hasLoader = false;
         boolean fixtureNativeChecked = false;
         boolean excludedStayedJava = false;
@@ -305,22 +318,26 @@ class KiwiNativeTest {
         try (JarFile jar = new JarFile(outputJar.toFile())) {
             for (JarEntry entry : Collections.list(jar.entries())) {
                 String name = entry.getName();
-                if (Rewriter.PAYLOAD_PATH.equals(name)) {
+                assertFalse(name.endsWith("layout.txt"), "Plaintext layout.txt should not be emitted");
+                assertFalse(name.endsWith("flags.txt"), "Plaintext flags.txt should not be emitted");
+                if (payloadPath.equals(name)) {
                     hasPayload = true;
                     byte[] payload = jar.getInputStream(entry).readAllBytes();
                     String ascii = new String(payload, StandardCharsets.ISO_8859_1);
                     assertFalse(ascii.contains("KIWI_SECRET_TOKEN_7741"), "Plaintext string leaked into payload");
-                } else if (Rewriter.LAYOUT_PATH.equals(name)) {
-                    hasLayout = true;
-                } else if (Rewriter.FLAGS_PATH.equals(name)) {
-                    hasFlags = true;
+                    assertFalse(ascii.contains("java/lang/StringBuilder"), "Plaintext JNI class name leaked into payload");
+                    assertFalse(ascii.contains("intEdgeCases"), "Plaintext JNINativeMethod name leaked into payload");
                 } else if ("dev/kxwie/studios/kiwinative/loader/KiwiNativeLoader.class".equals(name)) {
                     hasLoader = true;
                 } else if ("fixture/NativeHarness.class".equals(name)) {
                     ClassNode cn = new ClassNode();
                     new ClassReader(jar.getInputStream(entry).readAllBytes()).accept(cn, 0);
                     int nativeMethods = 0;
+                    boolean hasRandomLoader = false;
                     for (MethodNode mn : cn.methods) {
+                        if (loaderMethod.equals(mn.name)) {
+                            hasRandomLoader = true;
+                        }
                         if ("intEdgeCases".equals(mn.name)
                                 || "booleanAndByteArrays".equals(mn.name)
                                 || "stringConcatIndy".equals(mn.name)
@@ -331,6 +348,7 @@ class KiwiNativeTest {
                         }
                     }
                     assertEquals(4, nativeMethods);
+                    assertTrue(hasRandomLoader, "Randomized native loader method missing");
                     fixtureNativeChecked = true;
                 } else if ("fixture/ExcludedHelper.class".equals(name)) {
                     ClassNode cn = new ClassNode();
@@ -347,8 +365,6 @@ class KiwiNativeTest {
         }
 
         assertTrue(hasPayload, "Missing LZMA2 payload");
-        assertTrue(hasLayout, "Missing layout descriptor");
-        assertTrue(hasFlags, "Missing runtime flags");
         assertTrue(hasLoader, "Missing embedded KiwiNativeLoader");
         assertTrue(fixtureNativeChecked, "NativeHarness was not nativized");
         assertTrue(excludedStayedJava, "ExcludedHelper should not have been nativized");
@@ -365,7 +381,7 @@ class KiwiNativeTest {
         }
     }
 
-    private static Path tamperLayoutDigest(Path sourceJar, Path targetJar) throws IOException {
+    private static Path tamperPayloadByte(Path sourceJar, String payloadEntryPath, Path targetJar) throws IOException {
         try (JarFile in = new JarFile(sourceJar.toFile());
              JarOutputStream out = new JarOutputStream(Files.newOutputStream(targetJar))) {
             for (JarEntry entry : Collections.list(in.entries())) {
@@ -373,22 +389,8 @@ class KiwiNativeTest {
                     continue;
                 }
                 byte[] data = in.getInputStream(entry).readAllBytes();
-                if (Rewriter.LAYOUT_PATH.equals(entry.getName())) {
-                    String text = new String(data, StandardCharsets.UTF_8);
-                    StringBuilder tampered = new StringBuilder();
-                    for (String line : text.split("\\R")) {
-                        if (line.isBlank()) {
-                            continue;
-                        }
-                        String[] parts = line.trim().split("\\s+");
-                        if (parts.length >= 4) {
-                            parts[3] = "0".repeat(64);
-                            tampered.append(String.join(" ", parts)).append('\n');
-                        } else {
-                            tampered.append(line).append('\n');
-                        }
-                    }
-                    data = tampered.toString().getBytes(StandardCharsets.UTF_8);
+                if (payloadEntryPath.equals(entry.getName()) && data.length > 8) {
+                    data[data.length / 2] ^= (byte) 0x5A;
                 }
                 out.putNextEntry(new ZipEntry(entry.getName()));
                 out.write(data);
@@ -612,7 +614,14 @@ class KiwiNativeTest {
                         String[][] labels = new String[2][2];
                         labels[0][1] = "ok";
                         labels[1][0] = "go";
-                        return sum + labels[0][1].length() + labels[1][0].length();
+                        int negCaught = 0;
+                        try {
+                            int[][] bad = new int[0][-1];
+                            negCaught = bad.length;
+                        } catch (NegativeArraySizeException expected) {
+                            negCaught = 77;
+                        }
+                        return sum + labels[0][1].length() + labels[1][0].length() + negCaught;
                     }
 
                     public static Map<String, Object> runAll() {

@@ -142,19 +142,21 @@ public final class Config {
             return false;
         }
 
+        boolean included = false;
         if (this.includeAnnotation != null
                 && (hasAnnotation(classNode.visibleAnnotations, this.includeAnnotation)
                 || hasAnnotation(classNode.invisibleAnnotations, this.includeAnnotation)
                 || hasAnnotation(methodNode.visibleAnnotations, this.includeAnnotation)
                 || hasAnnotation(methodNode.invisibleAnnotations, this.includeAnnotation))) {
-            return true;
-        }
-
-        boolean included = this.include.isEmpty() && this.includeAnnotation == null;
-        for (MethodMatcher matcher : this.include) {
-            if (matcher.matches(classNode.name, methodNode.name, methodNode.desc)) {
-                included = true;
-                break;
+            included = true;
+        } else if (this.include.isEmpty() && this.includeAnnotation == null) {
+            included = true;
+        } else {
+            for (MethodMatcher matcher : this.include) {
+                if (matcher.matches(classNode.name, methodNode.name, methodNode.desc)) {
+                    included = true;
+                    break;
+                }
             }
         }
         if (!included) {

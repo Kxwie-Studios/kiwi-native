@@ -125,7 +125,11 @@ public final class CType {
     }
 
     public static String loaderSymbol(String internalName) {
-        return "Java_" + mangle(internalName) + "__00024kiwiLoader";
+        return loaderSymbol(internalName, "$kiwiLoader");
+    }
+
+    public static String loaderSymbol(String internalName, String loaderMethodName) {
+        return "Java_" + mangle(internalName) + "_" + mangle(loaderMethodName);
     }
 
     public static String defaultReturn(String descriptor) {

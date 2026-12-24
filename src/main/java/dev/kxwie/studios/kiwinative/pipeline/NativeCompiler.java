@@ -12,6 +12,28 @@ import java.util.List;
 import java.util.Locale;
 
 public final class NativeCompiler {
+    private static final String PORTABLE_JNI_MD_H = "#ifndef _JAVASOFT_JNI_MD_H_\n"
+            + "#define _JAVASOFT_JNI_MD_H_\n"
+            + "#include <stdint.h>\n"
+            + "#if defined(_WIN32) || defined(__CYGWIN__)\n"
+            + "  #define JNIEXPORT __declspec(dllexport)\n"
+            + "  #define JNIIMPORT __declspec(dllimport)\n"
+            + "  #define JNICALL __stdcall\n"
+            + "#else\n"
+            + "  #if (defined(__GNUC__) && ((__GNUC__ > 4) || (__GNUC__ == 4 && __GNUC_MINOR__ > 2))) || defined(__clang__)\n"
+            + "    #define JNIEXPORT __attribute__((visibility(\"default\")))\n"
+            + "    #define JNIIMPORT __attribute__((visibility(\"default\")))\n"
+            + "  #else\n"
+            + "    #define JNIEXPORT\n"
+            + "    #define JNIIMPORT\n"
+            + "  #endif\n"
+            + "  #define JNICALL\n"
+            + "#endif\n"
+            + "typedef int32_t jint;\n"
+            + "typedef int64_t jlong;\n"
+            + "typedef signed char jbyte;\n"
+            + "#endif\n";
+
     public enum Kind {
         ZIG,
         MSVC_VCVARS,
@@ -64,7 +86,7 @@ public final class NativeCompiler {
         }
 
         if (windows) {
-            Path vcvars = findMsvcVcvars64();
+            Path vcvars = findMsvcVcvars();
             if (vcvars != null) {
                 return new NativeCompiler(Kind.MSVC_VCVARS, vcvars);
             }
@@ -107,7 +129,7 @@ public final class NativeCompiler {
         }
 
         Path outputLib = workDir.resolve(target.name().toLowerCase(Locale.ROOT) + target.extension());
-        List<Path> includes = jniIncludes();
+        List<Path> includes = prepareIncludes(workDir, target != host);
         if (includes.isEmpty()) {
             throw new IOException("Could not locate JDK JNI headers (jni.h) under JAVA_HOME or java.home");
         }
@@ -140,9 +162,31 @@ public final class NativeCompiler {
         return Files.readAllBytes(outputLib);
     }
 
+    private List<Path> prepareIncludes(Path workDir, boolean crossCompile) throws IOException {
+        List<Path> base = jniIncludes();
+        if (base.isEmpty()) {
+            return List.of();
+        }
+        Path shimDir = workDir.resolve("kn_inc");
+        Files.createDirectories(shimDir);
+        Files.writeString(shimDir.resolve("jni_md.h"), PORTABLE_JNI_MD_H, StandardCharsets.UTF_8);
+
+        List<Path> result = new ArrayList<>();
+        result.add(shimDir.toAbsolutePath().normalize());
+        result.add(base.get(0));
+        if (!crossCompile) {
+            for (int i = 1; i < base.size(); i++) {
+                result.add(base.get(i));
+            }
+        }
+        return result;
+    }
+
     private List<String> buildZigCommand(
             Path cFile, Path outputLib, Platform target, Options options, List<Path> includes
     ) {
+        boolean win = target == Platform.WINDOWS_X86_64 || target == Platform.WINDOWS_AARCH64;
+        boolean mac = target == Platform.MACOS_X86_64 || target == Platform.MACOS_AARCH64;
         List<String> cmd = new ArrayList<>();
         cmd.add(this.executable.toString());
         cmd.add("cc");
@@ -152,13 +196,22 @@ public final class NativeCompiler {
         cmd.add("-target");
         cmd.add(target.zigTriple());
         cmd.add(options.isFastCompileEnabled() ? "-Oz" : "-O2");
-        cmd.add("-Wl,-s");
-        cmd.add("-fPIC");
+        if (!win) {
+            cmd.add("-fPIC");
+        }
+        if (mac) {
+            cmd.add("-Wl,-x");
+        } else {
+            cmd.add("-Wl,-s");
+        }
         for (Path inc : includes) {
             cmd.add("-I");
             cmd.add(inc.toString());
         }
         cmd.add(cFile.toString());
+        if (!win && !mac) {
+            cmd.add("-lm");
+        }
         cmd.add("-o");
         cmd.add(outputLib.toString());
         return cmd;
@@ -167,16 +220,20 @@ public final class NativeCompiler {
     private List<String> buildGccClangCommand(
             Path cFile, Path outputLib, Platform target, Options options, List<Path> includes
     ) {
+        boolean win = target == Platform.WINDOWS_X86_64 || target == Platform.WINDOWS_AARCH64;
+        boolean mac = target == Platform.MACOS_X86_64 || target == Platform.MACOS_AARCH64;
         List<String> cmd = new ArrayList<>();
         cmd.add(this.executable.toString());
         cmd.add("-std=c11");
         cmd.add("-shared");
         cmd.add("-fvisibility=hidden");
         cmd.add(options.isFastCompileEnabled() ? "-O1" : "-O2");
-        if (target != Platform.WINDOWS_X86_64 && target != Platform.WINDOWS_AARCH64) {
+        if (!win) {
             cmd.add("-fPIC");
         }
-        if (target == Platform.LINUX_X86_64 || target == Platform.LINUX_AARCH64) {
+        if (mac) {
+            cmd.add("-Wl,-x");
+        } else {
             cmd.add("-Wl,-s");
         }
         for (Path inc : includes) {
@@ -184,7 +241,7 @@ public final class NativeCompiler {
             cmd.add(inc.toString());
         }
         cmd.add(cFile.toString());
-        if (target == Platform.LINUX_X86_64 || target == Platform.LINUX_AARCH64) {
+        if (!win && !mac) {
             cmd.add("-lm");
         }
         cmd.add("-o");
@@ -197,23 +254,27 @@ public final class NativeCompiler {
     ) throws IOException {
         Path script = workDir.resolve("build_msvc.cmd");
         StringBuilder cl = new StringBuilder();
-        cl.append("cl.exe /nologo /std:c11 /LD /MD ");
+        cl.append("cl.exe /nologo /utf-8 /std:c11 /LD /MD ");
         cl.append(options.isFastCompileEnabled() ? "/O1 " : "/O2 ");
         cl.append("/W2 ");
         for (Path inc : includes) {
-            cl.append("/I\"").append(inc).append("\" ");
+            cl.append("/I\"").append(escapeBatchPath(inc.toString())).append("\" ");
         }
-        cl.append("\"").append(cFile).append("\" ");
-        cl.append("/Fe:\"").append(outputLib).append("\" ");
+        cl.append("\"").append(escapeBatchPath(cFile.toString())).append("\" ");
+        cl.append("/Fe:\"").append(escapeBatchPath(outputLib.toString())).append("\" ");
         cl.append("/link /OPT:REF /OPT:ICF");
 
         String batch = "@echo off\r\n"
-                + "call \"" + this.executable + "\" >nul\r\n"
+                + "call \"" + escapeBatchPath(this.executable.toString()) + "\" >nul\r\n"
                 + "if errorlevel 1 exit /b 1\r\n"
                 + cl + "\r\n";
         Files.writeString(script, batch, StandardCharsets.UTF_8);
 
         return List.of("cmd.exe", "/c", script.toString());
+    }
+
+    private static String escapeBatchPath(String path) {
+        return path.replace("%", "%%");
     }
 
     public static List<Path> jniIncludes() {
@@ -265,7 +326,8 @@ public final class NativeCompiler {
         return null;
     }
 
-    private static Path findMsvcVcvars64() {
+    private static Path findMsvcVcvars() {
+        String scriptName = Platform.currentHost() == Platform.WINDOWS_AARCH64 ? "vcvarsarm64.bat" : "vcvars64.bat";
         Path vswhere = Paths.get(
                 System.getenv("ProgramFiles(x86)") != null ? System.getenv("ProgramFiles(x86)") : "C:\\Program Files (x86)",
                 "Microsoft Visual Studio", "Installer", "vswhere.exe"
@@ -281,7 +343,7 @@ public final class NativeCompiler {
                 ).redirectErrorStream(true).start();
                 String out = new String(p.getInputStream().readAllBytes(), StandardCharsets.UTF_8).trim();
                 if (p.waitFor() == 0 && !out.isEmpty()) {
-                    Path vcvars = Paths.get(out.split("\\R")[0].trim(), "VC", "Auxiliary", "Build", "vcvars64.bat");
+                    Path vcvars = Paths.get(out.split("\\R")[0].trim(), "VC", "Auxiliary", "Build", scriptName);
                     if (Files.isRegularFile(vcvars)) {
                         return vcvars.toAbsolutePath().normalize();
                     }
@@ -296,7 +358,7 @@ public final class NativeCompiler {
                 "C:\\Program Files\\Microsoft Visual Studio\\2022\\Professional",
                 "C:\\Program Files\\Microsoft Visual Studio\\2022\\Enterprise"
         }) {
-            Path vcvars = Paths.get(base, "VC", "Auxiliary", "Build", "vcvars64.bat");
+            Path vcvars = Paths.get(base, "VC", "Auxiliary", "Build", scriptName);
             if (Files.isRegularFile(vcvars)) {
                 return vcvars.toAbsolutePath().normalize();
             }

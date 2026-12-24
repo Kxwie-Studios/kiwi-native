@@ -32,10 +32,23 @@ public final class MethodMatcher {
         if (pattern == null) {
             return null;
         }
-        if (isDescriptor && pattern.startsWith("(") && pattern.contains(")")) {
+        if (isDescriptor && isLiteralDescriptor(pattern)) {
             return Pattern.compile(Pattern.quote(pattern));
         }
         return Pattern.compile(pattern);
+    }
+
+    private static boolean isLiteralDescriptor(String value) {
+        if (!value.startsWith("(") || !value.contains(")")) {
+            return false;
+        }
+        for (int i = 0; i < value.length(); i++) {
+            char c = value.charAt(i);
+            if (c == '*' || c == '+' || c == '?' || c == '|' || c == '^' || c == '\\' || c == '{' || c == '}') {
+                return false;
+            }
+        }
+        return true;
     }
 
     public boolean matches(String className, String methodName, String methodDesc) {

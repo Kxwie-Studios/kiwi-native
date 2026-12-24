@@ -5,16 +5,24 @@ import java.io.File;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
-import java.lang.management.ManagementFactory;
-import java.nio.charset.StandardCharsets;
+import java.lang.reflect.Method;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
+import java.util.List;
 import java.util.Locale;
 
 public final class KiwiNativeLoader extends InputStream {
-    private static final String LAYOUT_RESOURCE = "/dev/kxwie/studios/kiwinative/lib/layout.txt";
-    private static final String PAYLOAD_RESOURCE = "/dev/kxwie/studios/kiwinative/lib/payload.lzma2";
-    private static final String CONFIG_RESOURCE = "/dev/kxwie/studios/kiwinative/lib/flags.txt";
+    private static String embeddedLayout() {
+        return "__KN_LAYOUT__";
+    }
+
+    private static int embeddedFlags() {
+        return 3;
+    }
+
+    private static String payloadResource() {
+        return "__KN_PAYLOAD__";
+    }
 
     private DataInputStream in;
     private LzDictionary lz;
@@ -29,7 +37,7 @@ public final class KiwiNativeLoader extends InputStream {
     private final byte[] tempBuf = new byte[1];
 
     public KiwiNativeLoader(InputStream in) {
-        this(in, 0x1000000, null);
+        this(in, 0x800000, null);
     }
 
     public KiwiNativeLoader(InputStream in, int dictSize, byte[] presetDict) {
@@ -238,26 +246,28 @@ public final class KiwiNativeLoader extends InputStream {
         return ".so";
     }
 
+    @SuppressWarnings("unchecked")
     private static boolean hasDebugAgent() {
-        for (String arg : ManagementFactory.getRuntimeMXBean().getInputArguments()) {
-            String lower = arg.toLowerCase(Locale.ROOT);
-            if (lower.startsWith("-javaagent")
-                    || lower.startsWith("-agentlib:jdwp")
-                    || lower.startsWith("-xrunjdwp")
-                    || lower.equals("-xdebug")) {
-                return true;
+        try {
+            Class<?> mgmt = Class.forName("java.lang.management.ManagementFactory");
+            Method getMx = mgmt.getMethod("getRuntimeMXBean");
+            Object bean = getMx.invoke(null);
+            Method getArgs = bean.getClass().getMethod("getInputArguments");
+            List<String> args = (List<String>) getArgs.invoke(bean);
+            if (args == null) return false;
+            for (String arg : args) {
+                String lower = arg.toLowerCase(Locale.ROOT);
+                if (lower.startsWith("-javaagent")
+                        || lower.startsWith("-agentpath")
+                        || lower.startsWith("-agentlib")
+                        || lower.startsWith("-xrunjdwp")
+                        || lower.equals("-xdebug")) {
+                    return true;
+                }
             }
+        } catch (Throwable ignored) {
         }
         return false;
-    }
-
-    private static String readResourceText(String path) {
-        try (InputStream in = KiwiNativeLoader.class.getResourceAsStream(path)) {
-            if (in == null) return null;
-            return new String(in.readAllBytes(), StandardCharsets.UTF_8);
-        } catch (IOException e) {
-            return null;
-        }
     }
 
     private static String toHex(byte[] digest) {
@@ -271,59 +281,32 @@ public final class KiwiNativeLoader extends InputStream {
         return new String(out);
     }
 
-    static {
-        String flags = readResourceText(CONFIG_RESOURCE);
-        boolean antiDebug = flags == null || flags.contains("antiDebug=true");
-        boolean verifyIntegrity = flags == null || flags.contains("nativeIntegrity=true");
-
-        if (antiDebug && hasDebugAgent()) {
-            throw new UnsatisfiedLinkError("Native runtime blocked by debugger/agent policy");
-        }
-
-        String os = System.getProperty("os.name", "").toLowerCase(Locale.ROOT);
-        String arch = System.getProperty("os.arch", "").toLowerCase(Locale.ROOT);
-        String platform = platformKey(os, arch);
-        if (platform == null) {
-            throw new UnsatisfiedLinkError("Unsupported platform: " + os + " / " + arch);
-        }
-
-        String layoutText = readResourceText(LAYOUT_RESOURCE);
-        if (layoutText == null) {
-            throw new UnsatisfiedLinkError("Missing native layout descriptor");
-        }
-
-        long start = -1L;
-        long end = -1L;
-        String expectedSha256 = null;
-        for (String line : layoutText.split("\\R")) {
-            String[] parts = line.trim().split("\\s+");
-            if (parts.length >= 3 && parts[0].equals(platform)) {
-                start = Long.parseLong(parts[1]);
-                end = Long.parseLong(parts[2]);
-                if (parts.length >= 4) {
-                    expectedSha256 = parts[3];
-                }
-                break;
+    private static void sweepStaleTemps(File dir) {
+        File[] files = dir.listFiles();
+        if (files == null) return;
+        long cutoff = System.currentTimeMillis() - 600_000L;
+        for (File f : files) {
+            if (f.isFile() && f.getName().startsWith("kn-") && f.lastModified() < cutoff) {
+                f.delete();
             }
         }
+    }
 
-        if (start < 0L || end <= start) {
-            throw new UnsatisfiedLinkError("No native binary bundled for platform: " + platform);
+    private static File createExtractFile(String ext, boolean useFallback) throws IOException {
+        if (!useFallback) {
+            File tmp = new File(System.getProperty("java.io.tmpdir", "."));
+            sweepStaleTemps(tmp);
+            return File.createTempFile("kn-", ext, tmp);
         }
+        File fallback = new File(System.getProperty("user.home", "."), ".cache/kiwi-native");
+        fallback.mkdirs();
+        sweepStaleTemps(fallback);
+        return File.createTempFile("kn-", ext, fallback);
+    }
 
-        InputStream resourceStream = KiwiNativeLoader.class.getResourceAsStream(PAYLOAD_RESOURCE);
-        if (resourceStream == null) {
-            throw new UnsatisfiedLinkError("Missing native payload archive");
-        }
-
-        File file;
-        try {
-            file = File.createTempFile("kiwi-native-", extensionFor(platform));
-            file.deleteOnExit();
-        } catch (IOException e) {
-            throw new UnsatisfiedLinkError("Failed to create temp native library: " + e.getMessage());
-        }
-
+    private static void extractAndVerify(
+            InputStream resourceStream, File file, long start, long end, String expectedSha256, boolean verifyIntegrity
+    ) {
         MessageDigest sha256;
         try {
             sha256 = verifyIntegrity ? MessageDigest.getInstance("SHA-256") : null;
@@ -331,7 +314,7 @@ public final class KiwiNativeLoader extends InputStream {
             throw new UnsatisfiedLinkError("SHA-256 unavailable");
         }
 
-        byte[] buffer = new byte[4096];
+        byte[] buffer = new byte[8192];
         try (KiwiNativeLoader decoder = new KiwiNativeLoader(resourceStream);
              FileOutputStream out = new FileOutputStream(file)) {
             long pos = 0L;
@@ -358,14 +341,97 @@ public final class KiwiNativeLoader extends InputStream {
             throw new UnsatisfiedLinkError("Failed to extract native library: " + e.getMessage());
         }
 
-        if (sha256 != null && expectedSha256 != null && !expectedSha256.isEmpty()) {
+        if (verifyIntegrity) {
+            if (expectedSha256 == null || expectedSha256.length() != 64) {
+                file.delete();
+                throw new UnsatisfiedLinkError("Missing native library SHA-256 digest");
+            }
             String actual = toHex(sha256.digest());
             if (!expectedSha256.equalsIgnoreCase(actual)) {
                 file.delete();
                 throw new UnsatisfiedLinkError("Native library SHA-256 integrity check failed");
             }
         }
+    }
 
-        System.load(file.getAbsolutePath());
+    static {
+        int flags = embeddedFlags();
+        boolean antiDebug = (flags & 1) != 0;
+        boolean verifyIntegrity = (flags & 2) != 0;
+
+        if (antiDebug && hasDebugAgent()) {
+            throw new UnsatisfiedLinkError("Native runtime blocked by debugger/agent policy");
+        }
+
+        String os = System.getProperty("os.name", "").toLowerCase(Locale.ROOT);
+        String arch = System.getProperty("os.arch", "").toLowerCase(Locale.ROOT);
+        String platform = platformKey(os, arch);
+        if (platform == null) {
+            throw new UnsatisfiedLinkError("Unsupported platform: " + os + " / " + arch);
+        }
+
+        String layout = embeddedLayout();
+        if (layout == null || layout.isEmpty() || "__KN_LAYOUT__".equals(layout)) {
+            throw new UnsatisfiedLinkError("Missing embedded native layout descriptor");
+        }
+
+        long start = -1L;
+        long end = -1L;
+        String expectedSha256 = null;
+        for (String line : layout.split("\\R")) {
+            String[] parts = line.trim().split("\\s+");
+            if (parts.length >= 3 && parts[0].equals(platform)) {
+                start = Long.parseLong(parts[1]);
+                end = Long.parseLong(parts[2]);
+                if (parts.length >= 4) {
+                    expectedSha256 = parts[3];
+                }
+                break;
+            }
+        }
+
+        if (start < 0L || end <= start) {
+            throw new UnsatisfiedLinkError("No native binary bundled for platform: " + platform);
+        }
+
+        String payloadPath = payloadResource();
+        String ext = extensionFor(platform);
+        boolean isWindows = platform.startsWith("WINDOWS_");
+        UnsatisfiedLinkError firstFailure = null;
+        for (int attempt = 0; attempt < 2; attempt++) {
+            InputStream resourceStream = KiwiNativeLoader.class.getResourceAsStream(payloadPath);
+            if (resourceStream == null) {
+                throw new UnsatisfiedLinkError("Missing native payload archive");
+            }
+            File file;
+            try {
+                file = createExtractFile(ext, attempt == 1);
+                file.deleteOnExit();
+            } catch (IOException e) {
+                try { resourceStream.close(); } catch (IOException ignored) {}
+                if (attempt == 1) {
+                    throw new UnsatisfiedLinkError("Failed to create temp native library: " + e.getMessage());
+                }
+                continue;
+            }
+            extractAndVerify(resourceStream, file, start, end, expectedSha256, verifyIntegrity);
+            try {
+                System.load(file.getAbsolutePath());
+                if (!isWindows) {
+                    file.delete();
+                }
+                firstFailure = null;
+                break;
+            } catch (UnsatisfiedLinkError err) {
+                file.delete();
+                firstFailure = err;
+                if (isWindows) {
+                    break;
+                }
+            }
+        }
+        if (firstFailure != null) {
+            throw firstFailure;
+        }
     }
 }

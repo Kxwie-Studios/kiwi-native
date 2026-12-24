@@ -16,7 +16,6 @@ public final class ClassNativizer {
     private static final String LOADER = "dev/kxwie/studios/kiwinative/loader/KiwiNativeLoader";
     private static final String LOADER_PREFIX = "dev/kxwie/studios/kiwinative/loader/";
     private static final String CLINIT = "<clinit>";
-    private static final String LOADER_METHOD = "$kiwiLoader";
 
     public static final class Registration {
         public final String name;
@@ -53,8 +52,11 @@ public final class ClassNativizer {
     private ClassNativizer() {
     }
 
-    public static Result nativize(String entryName, byte[] bytes, int classIndex, Config config) {
+    public static Result nativize(
+            String entryName, byte[] bytes, int classIndex, Config config, NativeMetaPool meta, String loaderMethodName
+    ) {
         if (entryName.startsWith(LOADER_PREFIX)
+                || entryName.startsWith("META-INF/versions/")
                 || entryName.endsWith("module-info.class")
                 || entryName.endsWith("package-info.class")) {
             return new Result(bytes, null, List.of());
@@ -86,7 +88,7 @@ public final class ClassNativizer {
             String cSource;
             try {
                 cSource = NativeMethodTranslator.translate(
-                        functionName, node.name, method, config != null ? config.options() : null);
+                        functionName, node.name, method, config != null ? config.options() : null, meta);
             } catch (RuntimeException unsupported) {
                 continue;
             }
@@ -95,7 +97,7 @@ public final class ClassNativizer {
             registrations.add(new Registration(method.name, method.desc, functionName, isStatic, cSource));
 
             method.access |= Opcodes.ACC_NATIVE;
-            method.access &= ~Opcodes.ACC_ABSTRACT;
+            method.access &= ~(Opcodes.ACC_ABSTRACT | Opcodes.ACC_STRICT);
             method.instructions.clear();
             if (method.tryCatchBlocks != null) {
                 method.tryCatchBlocks.clear();
@@ -113,7 +115,7 @@ public final class ClassNativizer {
 
         boolean hasLoader = false;
         for (MethodNode method : node.methods) {
-            if (LOADER_METHOD.equals(method.name) && "()V".equals(method.desc)) {
+            if (loaderMethodName.equals(method.name) && "()V".equals(method.desc)) {
                 hasLoader = true;
                 break;
             }
@@ -121,7 +123,7 @@ public final class ClassNativizer {
         if (!hasLoader) {
             node.methods.add(new MethodNode(
                     Opcodes.ACC_PRIVATE | Opcodes.ACC_STATIC | Opcodes.ACC_NATIVE,
-                    LOADER_METHOD,
+                    loaderMethodName,
                     "()V",
                     null,
                     null
@@ -143,7 +145,7 @@ public final class ClassNativizer {
 
         InsnList prefix = new InsnList();
         prefix.add(new MethodInsnNode(Opcodes.INVOKESTATIC, LOADER, "init", "()V", false));
-        prefix.add(new MethodInsnNode(Opcodes.INVOKESTATIC, node.name, LOADER_METHOD, "()V", false));
+        prefix.add(new MethodInsnNode(Opcodes.INVOKESTATIC, node.name, loaderMethodName, "()V", false));
         clinit.instructions.insert(prefix);
 
         ClassWriter writer = new ClassWriter(ClassWriter.COMPUTE_MAXS);

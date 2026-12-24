@@ -2,9 +2,14 @@ package dev.kxwie.studios.kiwinative.translate;
 
 import dev.kxwie.studios.kiwinative.pipeline.Options;
 import java.util.ArrayList;
+import java.util.Collections;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Random;
+import java.util.Set;
 import org.objectweb.asm.Opcodes;
 import org.objectweb.asm.Type;
 import org.objectweb.asm.tree.AbstractInsnNode;
@@ -25,6 +30,11 @@ import org.objectweb.asm.tree.TypeInsnNode;
 import org.objectweb.asm.tree.VarInsnNode;
 
 public final class NativeMethodTranslator {
+    private static final Set<String> POLYMORPHIC_OWNERS = Set.of(
+            "java/lang/invoke/MethodHandle",
+            "java/lang/invoke/VarHandle"
+    );
+
     private static final class HandlerEntry {
         final String exceptionType;
         final int handlerIndex;
@@ -35,8 +45,22 @@ public final class NativeMethodTranslator {
         }
     }
 
+    private static final class FlatBlock {
+        final int startIndex;
+        final int endIndex;
+        final int stateToken;
+        int nextStateToken;
+
+        FlatBlock(int startIndex, int endIndex, int stateToken) {
+            this.startIndex = startIndex;
+            this.endIndex = endIndex;
+            this.stateToken = stateToken;
+        }
+    }
+
     private final MethodNode method;
     private final Options options;
+    private final NativeMetaPool meta;
     private final StackFlow.State[] states;
     private final Map<AbstractInsnNode, Integer> indexes = new IdentityHashMap<>();
     private final List<List<HandlerEntry>> handlersByInsn;
@@ -46,12 +70,15 @@ public final class NativeMethodTranslator {
     private final Type[] arguments;
     private final Type result;
     private final boolean isStatic;
-    private int stringSeedCounter = 0;
+    private boolean flattened;
+    private int flatXorKey;
+    private Map<Integer, Integer> labelToState;
 
-    private NativeMethodTranslator(String owner, MethodNode method, Options options) {
+    private NativeMethodTranslator(String owner, MethodNode method, Options options, NativeMetaPool meta) {
         this.owner = owner;
         this.method = method;
         this.options = options != null ? options : new Options();
+        this.meta = meta != null ? meta : new NativeMetaPool();
         this.isStatic = (method.access & Opcodes.ACC_STATIC) != 0;
         this.arguments = Type.getArgumentTypes(method.desc);
         this.result = Type.getReturnType(method.desc);
@@ -84,6 +111,14 @@ public final class NativeMethodTranslator {
                 case Opcodes.JSR:
                 case Opcodes.RET:
                     return false;
+                case Opcodes.INVOKEVIRTUAL:
+                case Opcodes.INVOKESPECIAL:
+                case Opcodes.INVOKESTATIC:
+                case Opcodes.INVOKEINTERFACE:
+                    if (POLYMORPHIC_OWNERS.contains(((MethodInsnNode) node).owner)) {
+                        return false;
+                    }
+                    break;
                 case Opcodes.INVOKEDYNAMIC:
                     if (!isSupportedStringConcat((InvokeDynamicInsnNode) node)) {
                         return false;
@@ -127,7 +162,13 @@ public final class NativeMethodTranslator {
     }
 
     public static String translate(String functionName, String owner, MethodNode method, Options options) {
-        return new NativeMethodTranslator(owner, method, options).emit(functionName);
+        return translate(functionName, owner, method, options, new NativeMetaPool());
+    }
+
+    public static String translate(
+            String functionName, String owner, MethodNode method, Options options, NativeMetaPool meta
+    ) {
+        return new NativeMethodTranslator(owner, method, options, meta).emit(functionName);
     }
 
     private void mapHandlers() {
@@ -166,6 +207,54 @@ public final class NativeMethodTranslator {
         return StackFlow.step(this.method.instructions.get(index), state).height();
     }
 
+    private List<FlatBlock> buildFlatBlocks(String functionName) {
+        int size = this.method.instructions.size();
+        List<Integer> starts = new ArrayList<>();
+        starts.add(0);
+        for (int i = 1; i < size; i++) {
+            if (this.method.instructions.get(i) instanceof LabelNode) {
+                starts.add(i);
+            }
+        }
+        if (starts.size() < 2) {
+            return null;
+        }
+
+        long seed = this.meta.nextKey() ^ functionName.hashCode();
+        Random rng = new Random(seed);
+        Set<Integer> used = new HashSet<>();
+        int exitToken = nextUniqueToken(rng, used);
+        this.flatXorKey = nextUniqueToken(rng, used);
+
+        List<FlatBlock> blocks = new ArrayList<>(starts.size());
+        Map<Integer, Integer> lblMap = new HashMap<>();
+        for (int b = 0; b < starts.size(); b++) {
+            int start = starts.get(b);
+            int end = (b + 1 < starts.size()) ? starts.get(b + 1) : size;
+            int tok = nextUniqueToken(rng, used);
+            blocks.add(new FlatBlock(start, end, tok));
+            if (this.method.instructions.get(start) instanceof LabelNode) {
+                lblMap.put(start, tok);
+            }
+        }
+        for (int b = 0; b < blocks.size(); b++) {
+            blocks.get(b).nextStateToken = (b + 1 < blocks.size()) ? blocks.get(b + 1).stateToken : exitToken;
+        }
+        if (this.method.instructions.get(0) instanceof LabelNode) {
+            lblMap.put(0, blocks.get(0).stateToken);
+        }
+        this.labelToState = lblMap;
+        return blocks;
+    }
+
+    private static int nextUniqueToken(Random rng, Set<Integer> used) {
+        int tok;
+        do {
+            tok = rng.nextInt();
+        } while (tok == 0 || !used.add(tok));
+        return tok;
+    }
+
     private String emit(String functionName) {
         int localCount = Math.max(this.method.maxLocals, this.initialLocalCount());
         if (localCount < 1) {
@@ -179,13 +268,11 @@ public final class NativeMethodTranslator {
         this.out.append("    jvalue stack[").append(stackCount).append("];\n");
         this.out.append("    memset(local, 0, sizeof(local));\n");
         this.out.append("    memset(stack, 0, sizeof(stack));\n");
+        this.out.append("    if ((*env)->EnsureLocalCapacity(env, 128) < 0) { ")
+                .append(CType.defaultReturn(this.result.getDescriptor())).append(" }\n");
 
         if (this.options.isFlowObfuscationEnabled()) {
-            long seed = 0x9E3779B97F4A7C15L;
-            for (int i = 0; i < functionName.length(); i++) {
-                seed = (seed ^ functionName.charAt(i)) * 0x100000001B3L;
-            }
-            long u = seed & 0xFFFFFFFFL;
+            long u = this.meta.nextInt() & 0xFFFFFFFFL;
             this.out.append("    { volatile uint32_t _k = ").append(u).append("u; ")
                     .append("if ((((_k * (_k + 1u)) & 1u) != 0u) || ((((_k | 1u) * (_k | 1u)) & 7u) != 1u)) { ")
                     .append(CType.defaultReturn(this.result.getDescriptor())).append(" } }\n");
@@ -203,30 +290,83 @@ public final class NativeMethodTranslator {
             local += this.arguments[index].getSize();
         }
 
-        int size = this.method.instructions.size();
-        for (int index = 0; index < size; index++) {
-            AbstractInsnNode node = this.method.instructions.get(index);
-            if (node instanceof LabelNode) {
-                this.out.append("  L").append(index).append(":;\n");
-                continue;
-            }
-            int opcode = node.getOpcode();
-            if (opcode < 0) {
-                continue;
-            }
-            int before = this.inputHeight(index);
-            if (before < 0) {
-                continue;
-            }
-            int after = this.outputHeight(index);
-            this.emitInstruction(node, opcode, before, after, index);
-            if (mayThrow(opcode) && fallsThrough(opcode)) {
-                this.emitExceptionCheck(index);
-            }
-        }
+        List<FlatBlock> flatBlocks = this.options.isFlowObfuscationEnabled()
+                ? this.buildFlatBlocks(functionName)
+                : null;
 
-        this.out.append("    ").append(CType.defaultReturn(this.result.getDescriptor())).append('\n');
+        if (flatBlocks != null) {
+            this.flattened = true;
+            int entryState = flatBlocks.get(0).stateToken;
+            List<FlatBlock> shuffled = new ArrayList<>(flatBlocks);
+            Collections.shuffle(shuffled, new Random(this.meta.nextKey()));
+
+            this.out.append("    uint32_t _st = ").append(Integer.toUnsignedString(entryState)).append("u;\n");
+            this.out.append("    const uint32_t _sk = ").append(Integer.toUnsignedString(this.flatXorKey)).append("u;\n");
+            this.out.append("    for (;;) {\n");
+            this.out.append("        switch (_st ^ _sk) {\n");
+            for (FlatBlock block : shuffled) {
+                int caseKey = block.stateToken ^ this.flatXorKey;
+                this.out.append("        case ").append(Integer.toUnsignedString(caseKey)).append("u: {\n");
+                for (int index = block.startIndex; index < block.endIndex; index++) {
+                    AbstractInsnNode node = this.method.instructions.get(index);
+                    int opcode = node.getOpcode();
+                    if (opcode < 0) {
+                        continue;
+                    }
+                    int before = this.inputHeight(index);
+                    if (before < 0) {
+                        continue;
+                    }
+                    int after = this.outputHeight(index);
+                    this.emitInstruction(node, opcode, before, after, index);
+                    if (mayThrow(opcode) && fallsThrough(opcode)) {
+                        this.emitExceptionCheck(index);
+                    }
+                }
+                this.out.append("            _st = ").append(Integer.toUnsignedString(block.nextStateToken))
+                        .append("u; break;\n");
+                this.out.append("        }\n");
+            }
+            this.out.append("        default: ").append(CType.defaultReturn(this.result.getDescriptor())).append('\n');
+            this.out.append("        }\n");
+            this.out.append("    }\n");
+        } else {
+            this.flattened = false;
+            int size = this.method.instructions.size();
+            for (int index = 0; index < size; index++) {
+                AbstractInsnNode node = this.method.instructions.get(index);
+                if (node instanceof LabelNode) {
+                    this.out.append("  L").append(index).append(":;\n");
+                    continue;
+                }
+                int opcode = node.getOpcode();
+                if (opcode < 0) {
+                    continue;
+                }
+                int before = this.inputHeight(index);
+                if (before < 0) {
+                    continue;
+                }
+                int after = this.outputHeight(index);
+                this.emitInstruction(node, opcode, before, after, index);
+                if (mayThrow(opcode) && fallsThrough(opcode)) {
+                    this.emitExceptionCheck(index);
+                }
+            }
+            this.out.append("    ").append(CType.defaultReturn(this.result.getDescriptor())).append('\n');
+        }
         return this.out.append("}\n").toString();
+    }
+
+    private String jumpToLabel(int labelIndex) {
+        if (this.flattened) {
+            Integer tok = this.labelToState.get(labelIndex);
+            if (tok == null) {
+                throw new IllegalStateException("Missing flat state for label " + labelIndex);
+            }
+            return "{ _st = " + Integer.toUnsignedString(tok) + "u; break; }";
+        }
+        return "goto L" + labelIndex + ";";
     }
 
     private void emitExceptionCheck(int index) {
@@ -246,14 +386,15 @@ public final class NativeMethodTranslator {
         boolean hasCatchAll = false;
         for (HandlerEntry entry : handlers) {
             if (entry.exceptionType == null) {
-                this.out.append("        stack[0].l = ").append(exVar).append("; goto L").append(entry.handlerIndex).append(";\n");
+                this.out.append("        stack[0].l = ").append(exVar).append("; ")
+                        .append(jumpToLabel(entry.handlerIndex)).append('\n');
                 hasCatchAll = true;
                 break;
             }
-            this.out.append("        { jclass _ec = ").append(findClass(entry.exceptionType)).append("; ")
-                    .append("jboolean _hit = (_ec != NULL && (*env)->IsInstanceOf(env, ").append(exVar).append(", _ec)) ? JNI_TRUE : JNI_FALSE; ")
-                    .append("if (_ec != NULL) (*env)->DeleteLocalRef(env, _ec); ")
-                    .append("if (_hit) { stack[0].l = ").append(exVar).append("; goto L").append(entry.handlerIndex).append("; } }\n");
+            this.out.append("        { jclass _ec = ").append(cachedClass(entry.exceptionType)).append("; ")
+                    .append("if ((*env)->ExceptionCheck(env)) { ").append(CType.defaultReturn(this.result.getDescriptor())).append(" } ")
+                    .append("if (_ec != NULL && (*env)->IsInstanceOf(env, ").append(exVar).append(", _ec)) { ")
+                    .append("stack[0].l = ").append(exVar).append("; ").append(jumpToLabel(entry.handlerIndex)).append(" } }\n");
         }
         if (!hasCatchAll) {
             this.out.append("        (*env)->Throw(env, ").append(exVar).append("); ")
@@ -299,6 +440,7 @@ public final class NativeMethodTranslator {
 
     private static boolean mayThrow(int opcode) {
         switch (opcode) {
+            case Opcodes.LDC:
             case Opcodes.GETSTATIC:
             case Opcodes.PUTSTATIC:
             case Opcodes.GETFIELD:
@@ -343,8 +485,30 @@ public final class NativeMethodTranslator {
         this.out.append("    ").append(statement).append('\n');
     }
 
-    private static String findClass(String internalName) {
-        return "(*env)->FindClass(env, \"" + escape(internalName) + "\")";
+    private String cachedClass(String internalName) {
+        int slot = this.meta.classSlot(internalName);
+        int nameId = this.meta.internString(internalName);
+        return "kn_cls(env, " + slot + "u, " + nameId + "u)";
+    }
+
+    private String cachedMethod(String owner, String name, String desc, boolean isStaticCall, String clsVar) {
+        int slot = this.meta.methodSlot(owner, name, desc, isStaticCall);
+        int nameId = this.meta.internString(name);
+        int descId = this.meta.internString(desc);
+        return "kn_mid(env, " + slot + "u, " + clsVar + ", " + nameId + "u, " + descId + "u, " + (isStaticCall ? "1" : "0") + ")";
+    }
+
+    private String cachedField(String owner, String name, String desc, boolean isStaticField, String clsVar) {
+        int slot = this.meta.fieldSlot(owner, name, desc, isStaticField);
+        int nameId = this.meta.internString(name);
+        int descId = this.meta.internString(desc);
+        return "kn_fid(env, " + slot + "u, " + clsVar + ", " + nameId + "u, " + descId + "u, " + (isStaticField ? "1" : "0") + ")";
+    }
+
+    private String throwCall(String exceptionInternalName, String msg) {
+        int slot = this.meta.classSlot(exceptionInternalName);
+        int nameId = this.meta.internString(exceptionInternalName);
+        return "kn_throw(env, " + slot + "u, " + nameId + "u, " + (msg == null ? "NULL" : ("\"" + escape(msg) + "\"")) + ")";
     }
 
     private void emitInstruction(AbstractInsnNode node, int opcode, int before, int after, int index) {
@@ -696,7 +860,7 @@ public final class NativeMethodTranslator {
                 this.branch("!(*env)->IsSameObject(env, stack[" + (before - 2) + "].l, stack[" + (before - 1) + "].l)", node);
                 return;
             case Opcodes.GOTO:
-                this.line("goto L" + this.indexes.get(((JumpInsnNode) node).label) + ";");
+                this.line(this.jumpToLabel(this.indexes.get(((JumpInsnNode) node).label)));
                 return;
             case Opcodes.TABLESWITCH:
                 this.emitTableSwitch((TableSwitchInsnNode) node, before);
@@ -742,17 +906,17 @@ public final class NativeMethodTranslator {
                 this.emitStringConcat((InvokeDynamicInsnNode) node, before, after);
                 return;
             case Opcodes.NEW:
-                this.line("{ jclass _c = " + findClass(((TypeInsnNode) node).desc)
-                        + "; if (_c != NULL) { stack[" + (after - 1) + "].l = (*env)->AllocObject(env, _c); (*env)->DeleteLocalRef(env, _c); } }");
+                this.line("{ jclass _c = " + cachedClass(((TypeInsnNode) node).desc)
+                        + "; if (_c != NULL) stack[" + (after - 1) + "].l = (*env)->AllocObject(env, _c); }");
                 return;
             case Opcodes.NEWARRAY:
                 this.line("stack[" + (after - 1) + "].l = (*env)->New" + newArraySuffix(((IntInsnNode) node).operand)
                         + "Array(env, stack[" + (before - 1) + "].i);");
                 return;
             case Opcodes.ANEWARRAY:
-                this.line("{ jclass _c = " + findClass(((TypeInsnNode) node).desc)
-                        + "; if (_c != NULL) { stack[" + (after - 1) + "].l = (*env)->NewObjectArray(env, stack["
-                        + (before - 1) + "].i, _c, NULL); (*env)->DeleteLocalRef(env, _c); } }");
+                this.line("{ jclass _c = " + cachedClass(((TypeInsnNode) node).desc)
+                        + "; if (_c != NULL) stack[" + (after - 1) + "].l = (*env)->NewObjectArray(env, stack["
+                        + (before - 1) + "].i, _c, NULL); }");
                 return;
             case Opcodes.MULTIANEWARRAY:
                 this.emitMultiANewArray((MultiANewArrayInsnNode) node, before, after);
@@ -761,10 +925,10 @@ public final class NativeMethodTranslator {
                 this.emitCheckCast((TypeInsnNode) node, before, index);
                 return;
             case Opcodes.INSTANCEOF:
-                this.line("{ jclass _c = " + findClass(((TypeInsnNode) node).desc)
+                this.line("{ jclass _c = " + cachedClass(((TypeInsnNode) node).desc)
                         + "; stack[" + (after - 1) + "].i = (stack[" + (before - 1)
                         + "].l != NULL && _c != NULL && (*env)->IsInstanceOf(env, stack[" + (before - 1)
-                        + "].l, _c)) ? 1 : 0; if (_c != NULL) (*env)->DeleteLocalRef(env, _c); }");
+                        + "].l, _c)) ? 1 : 0; }");
                 return;
             case Opcodes.MONITORENTER:
                 this.emitNullCheck(before - 1, index);
@@ -790,8 +954,7 @@ public final class NativeMethodTranslator {
     private void emitIntDiv(int before, boolean rem, int index) {
         String a = "stack[" + (before - 2) + "].i";
         String b = "stack[" + (before - 1) + "].i";
-        this.out.append("    if (").append(b).append(" == 0) { (*env)->ThrowNew(env, ")
-                .append(findClass("java/lang/ArithmeticException")).append(", \"/ by zero\"); }\n");
+        this.line("if (" + b + " == 0) { " + throwCall("java/lang/ArithmeticException", "/ by zero") + "; }");
         this.emitExceptionCheck(index);
         this.line(a + " = (" + a + " == INT32_MIN && " + b + " == -1) ? " + (rem ? "0" : "INT32_MIN")
                 + " : (" + a + (rem ? " % " : " / ") + b + ");");
@@ -800,8 +963,7 @@ public final class NativeMethodTranslator {
     private void emitLongDiv(int before, boolean rem, int index) {
         String a = "stack[" + (before - 2) + "].j";
         String b = "stack[" + (before - 1) + "].j";
-        this.out.append("    if (").append(b).append(" == 0LL) { (*env)->ThrowNew(env, ")
-                .append(findClass("java/lang/ArithmeticException")).append(", \"/ by zero\"); }\n");
+        this.line("if (" + b + " == 0LL) { " + throwCall("java/lang/ArithmeticException", "/ by zero") + "; }");
         this.emitExceptionCheck(index);
         this.line(a + " = (" + a + " == INT64_MIN && " + b + " == -1LL) ? " + (rem ? "0LL" : "INT64_MIN")
                 + " : (" + a + (rem ? " % " : " / ") + b + ");");
@@ -815,9 +977,8 @@ public final class NativeMethodTranslator {
         List<HandlerEntry> handlers = this.handlersByInsn.get(index);
         this.out.append("    {\n");
         this.out.append("        jthrowable _ex = (jthrowable) stack[").append(before - 1).append("].l;\n");
-        this.out.append("        if (_ex == NULL) { (*env)->ThrowNew(env, ")
-                .append(findClass("java/lang/NullPointerException"))
-                .append(", \"\"); _ex = (*env)->ExceptionOccurred(env); (*env)->ExceptionClear(env); }\n");
+        this.out.append("        if (_ex == NULL) { ").append(throwCall("java/lang/NullPointerException", ""))
+                .append("; _ex = (*env)->ExceptionOccurred(env); (*env)->ExceptionClear(env); }\n");
         if (handlers != null && !handlers.isEmpty()) {
             this.emitHandlerDispatch("_ex", handlers);
         } else {
@@ -831,50 +992,45 @@ public final class NativeMethodTranslator {
         if ("java/lang/Object".equals(node.desc)) {
             return;
         }
-        String cls = findClass(node.desc);
-        this.line("{ jclass _c = " + cls + "; jboolean _bad = (stack[" + (before - 1)
+        this.line("{ jclass _c = " + cachedClass(node.desc) + "; if (stack[" + (before - 1)
                 + "].l != NULL && _c != NULL && !(*env)->IsInstanceOf(env, stack[" + (before - 1)
-                + "].l, _c)) ? JNI_TRUE : JNI_FALSE; if (_c != NULL) (*env)->DeleteLocalRef(env, _c); "
-                + "if (_bad) { (*env)->ThrowNew(env, " + findClass("java/lang/ClassCastException")
-                + ", \"" + escape(node.desc) + "\"); } }");
+                + "].l, _c)) { " + throwCall("java/lang/ClassCastException", "") + "; } }");
         this.emitExceptionCheck(index);
     }
 
     private void emitNullCheck(int slot, int index) {
-        this.line("if (stack[" + slot + "].l == NULL) { (*env)->ThrowNew(env, "
-                + findClass("java/lang/NullPointerException") + ", \"\"); }");
+        this.line("if (stack[" + slot + "].l == NULL) { " + throwCall("java/lang/NullPointerException", "") + "; }");
         this.emitExceptionCheck(index);
     }
 
     private void emitField(FieldInsnNode node, int opcode, int before, int after, int index) {
         String accessor = CType.accessor(node.desc);
         char slot = CType.slot(node.desc);
-        String classId = findClass(node.owner);
         boolean isStaticField = opcode == Opcodes.GETSTATIC || opcode == Opcodes.PUTSTATIC;
-        String id = "(*env)->" + (isStaticField ? "GetStaticFieldID" : "GetFieldID") + "(env, _c, \""
-                + escape(node.name) + "\", \"" + escape(node.desc) + "\")";
+        String clsExpr = cachedClass(node.owner);
+        String fidExpr = cachedField(node.owner, node.name, node.desc, isStaticField, "_c");
         switch (opcode) {
             case Opcodes.GETSTATIC:
-                this.line("{ jclass _c = " + classId + "; if (_c != NULL) { jfieldID _f = " + id
+                this.line("{ jclass _c = " + clsExpr + "; if (_c != NULL) { jfieldID _f = " + fidExpr
                         + "; if (_f != NULL) stack[" + (after - 1) + "]." + slot + " = (*env)->GetStatic"
-                        + accessor + "Field(env, _c, _f); (*env)->DeleteLocalRef(env, _c); } }");
+                        + accessor + "Field(env, _c, _f); } }");
                 return;
             case Opcodes.PUTSTATIC:
-                this.line("{ jclass _c = " + classId + "; if (_c != NULL) { jfieldID _f = " + id
-                        + "; if (_f != NULL) (*env)->SetStatic" + accessor + "Field(env, _c, _f, ("
-                        + jniArgCast(node.desc) + ") stack[" + (before - 1) + "]." + slot + "); (*env)->DeleteLocalRef(env, _c); } }");
+                this.line("{ jclass _c = " + clsExpr + "; if (_c != NULL) { jfieldID _f = " + fidExpr
+                        + "; if (_f != NULL) (*env)->SetStatic" + accessor + "Field(env, _c, _f, "
+                        + jniArgExpr(node.desc, before - 1) + "); } }");
                 return;
             case Opcodes.GETFIELD:
                 this.emitNullCheck(before - 1, index);
-                this.line("{ jclass _c = " + classId + "; if (_c != NULL) { jfieldID _f = " + id
+                this.line("{ jclass _c = " + clsExpr + "; if (_c != NULL) { jfieldID _f = " + fidExpr
                         + "; if (_f != NULL) stack[" + (after - 1) + "]." + slot + " = (*env)->Get"
-                        + accessor + "Field(env, stack[" + (before - 1) + "].l, _f); (*env)->DeleteLocalRef(env, _c); } }");
+                        + accessor + "Field(env, stack[" + (before - 1) + "].l, _f); } }");
                 return;
             case Opcodes.PUTFIELD:
                 this.emitNullCheck(before - 2, index);
-                this.line("{ jclass _c = " + classId + "; if (_c != NULL) { jfieldID _f = " + id
+                this.line("{ jclass _c = " + clsExpr + "; if (_c != NULL) { jfieldID _f = " + fidExpr
                         + "; if (_f != NULL) (*env)->Set" + accessor + "Field(env, stack[" + (before - 2)
-                        + "].l, _f, (" + jniArgCast(node.desc) + ") stack[" + (before - 1) + "]." + slot + "); (*env)->DeleteLocalRef(env, _c); } }");
+                        + "].l, _f, " + jniArgExpr(node.desc, before - 1) + "); } }");
                 return;
             default:
                 return;
@@ -891,34 +1047,51 @@ public final class NativeMethodTranslator {
         if ("makeConcat".equals(indy.bsm.getName())) {
             return true;
         }
-        return "makeConcatWithConstants".equals(indy.bsm.getName())
-                && indy.bsmArgs != null
-                && indy.bsmArgs.length >= 1
-                && indy.bsmArgs[0] instanceof String;
+        if (!"makeConcatWithConstants".equals(indy.bsm.getName())
+                || indy.bsmArgs == null
+                || indy.bsmArgs.length < 1
+                || !(indy.bsmArgs[0] instanceof String)) {
+            return false;
+        }
+        for (int i = 1; i < indy.bsmArgs.length; i++) {
+            Object arg = indy.bsmArgs[i];
+            if (!(arg instanceof String || arg instanceof Integer || arg instanceof Long
+                    || arg instanceof Float || arg instanceof Double)) {
+                return false;
+            }
+        }
+        return true;
     }
 
     private void emitMultiANewArray(MultiANewArrayInsnNode node, int before, int after) {
         int dims = node.dims;
         int base = before - dims;
+        int descId = this.meta.internString(node.desc);
         StringBuilder sb = new StringBuilder(160);
         sb.append("{ jint _dims[").append(dims).append("] = {");
         for (int i = 0; i < dims; i++) {
             if (i > 0) sb.append(", ");
             sb.append("stack[").append(base + i).append("].i");
         }
-        sb.append("}; stack[").append(after - 1).append("].l = kn_multianewarray(env, \"")
-                .append(escape(node.desc)).append("\", _dims, ").append(dims).append("); }");
+        sb.append("}; char _dsb[256]; size_t _dn = 0; char *_ds = kn_meta_dec(").append(descId)
+                .append("u, _dsb, sizeof(_dsb), &_dn); ")
+                .append("if (_ds != NULL) { stack[").append(after - 1)
+                .append("].l = kn_multianewarray_entry(env, _ds, _dims, ").append(dims)
+                .append("); kn_meta_free(_ds, _dsb, _dn); } }");
         this.line(sb.toString());
     }
 
     private void emitStringConcat(InvokeDynamicInsnNode indy, int before, int after) {
         Type[] argTypes = Type.getArgumentTypes(indy.desc);
         int base = before - argTypes.length;
+        String sbCls = cachedClass("java/lang/StringBuilder");
+        String sbInit = cachedMethod("java/lang/StringBuilder", "<init>", "()V", false, "_sbc");
+        String sbToStr = cachedMethod("java/lang/StringBuilder", "toString", "()Ljava/lang/String;", false, "_sbc");
         this.out.append("    {\n");
-        this.out.append("        jclass _sbc = (*env)->FindClass(env, \"java/lang/StringBuilder\");\n");
+        this.out.append("        jclass _sbc = ").append(sbCls).append(";\n");
         this.out.append("        jobject _sb = NULL;\n");
         this.out.append("        if (_sbc != NULL) {\n");
-        this.out.append("            jmethodID _init = (*env)->GetMethodID(env, _sbc, \"<init>\", \"()V\");\n");
+        this.out.append("            jmethodID _init = ").append(sbInit).append(";\n");
         this.out.append("            if (_init != NULL) _sb = (*env)->NewObject(env, _sbc, _init);\n");
         this.out.append("        }\n");
         this.out.append("        if (_sb != NULL && !(*env)->ExceptionCheck(env)) {\n");
@@ -961,12 +1134,11 @@ public final class NativeMethodTranslator {
             }
         }
 
-        this.out.append("                jmethodID _ts = (*env)->GetMethodID(env, _sbc, \"toString\", \"()Ljava/lang/String;\");\n");
+        this.out.append("                jmethodID _ts = ").append(sbToStr).append(";\n");
         this.out.append("                if (_ts != NULL) stack[").append(after - 1).append("].l = (*env)->CallObjectMethod(env, _sb, _ts);\n");
         this.out.append("            } while (0);\n");
         this.out.append("        }\n");
         this.out.append("        if (_sb != NULL) (*env)->DeleteLocalRef(env, _sb);\n");
-        this.out.append("        if (_sbc != NULL) (*env)->DeleteLocalRef(env, _sbc);\n");
         this.out.append("    }\n");
     }
 
@@ -974,28 +1146,30 @@ public final class NativeMethodTranslator {
         if (value.isEmpty()) {
             return;
         }
-        int seed = ((value.hashCode() ^ (++this.stringSeedCounter * 0x9E37)) & 0xFFFF) | 1;
-        int mult = (((this.stringSeedCounter * 131) ^ 0x45D9) & 0xFFFF) | 1;
+        long key = this.meta.nextKey();
+        String apExpr = cachedMethod("java/lang/StringBuilder", "append", "(Ljava/lang/String;)Ljava/lang/StringBuilder;", false, "_sbc");
         this.out.append("                { static const jchar _cs[").append(value.length()).append("] = {");
         for (int i = 0; i < value.length(); i++) {
             if (i > 0) this.out.append(',');
             int ch = value.charAt(i);
             if (this.options.isStringObfuscationEnabled()) {
-                ch = (ch ^ ((seed + i * mult) & 0xFFFF)) & 0xFFFF;
+                int mask = (int) (NativeMetaPool.splitMix64(key ^ (long) i) & 0xFFFFL);
+                ch = (ch ^ mask) & 0xFFFF;
             }
             this.out.append(ch);
         }
         this.out.append("};\n");
         if (this.options.isStringObfuscationEnabled()) {
             this.out.append("                  jstring _frag = kn_str_dec(env, _cs, ").append(value.length())
-                    .append(", ").append(seed).append("u, ").append(mult).append("u);\n");
+                    .append(", 0x").append(Long.toHexString(key)).append("ULL);\n");
         } else {
             this.out.append("                  jstring _frag = (*env)->NewString(env, _cs, ").append(value.length()).append(");\n");
         }
-        this.out.append("                  jmethodID _ap = (*env)->GetMethodID(env, _sbc, \"append\", \"(Ljava/lang/String;)Ljava/lang/StringBuilder;\");\n");
+        this.out.append("                  if (_frag == NULL || (*env)->ExceptionCheck(env)) { if (_frag != NULL) (*env)->DeleteLocalRef(env, _frag); break; }\n");
+        this.out.append("                  jmethodID _ap = ").append(apExpr).append(";\n");
         this.out.append("                  jobject _r = (_ap != NULL) ? (*env)->CallObjectMethod(env, _sb, _ap, _frag) : NULL;\n");
         this.out.append("                  if (_r != NULL) (*env)->DeleteLocalRef(env, _r);\n");
-        this.out.append("                  if (_frag != NULL) (*env)->DeleteLocalRef(env, _frag);\n");
+        this.out.append("                  (*env)->DeleteLocalRef(env, _frag);\n");
         this.out.append("                  if ((*env)->ExceptionCheck(env)) break; }\n");
     }
 
@@ -1039,8 +1213,8 @@ public final class NativeMethodTranslator {
                 argExpr = "stack[" + slotIndex + "].l";
                 break;
         }
-        this.out.append("                { jmethodID _ap = (*env)->GetMethodID(env, _sbc, \"append\", \"")
-                .append(appendDesc).append("\");\n")
+        String apExpr = cachedMethod("java/lang/StringBuilder", "append", appendDesc, false, "_sbc");
+        this.out.append("                { jmethodID _ap = ").append(apExpr).append(";\n")
                 .append("                  jobject _r = (_ap != NULL) ? (*env)->CallObjectMethod(env, _sb, _ap, ")
                 .append(argExpr).append(") : NULL;\n")
                 .append("                  if (_r != NULL) (*env)->DeleteLocalRef(env, _r);\n")
@@ -1057,10 +1231,10 @@ public final class NativeMethodTranslator {
         }
         String accessor = CType.accessor(returnType.getDescriptor());
         StringBuilder call = new StringBuilder(256);
-        call.append("{ jclass _c = ").append(findClass(node.owner)).append("; if (_c != NULL) { jmethodID _m = (*env)->")
-                .append(isStaticCall ? "GetStaticMethodID" : "GetMethodID")
-                .append("(env, _c, \"").append(escape(node.name)).append("\", \"").append(escape(node.desc))
-                .append("\"); if (_m != NULL) { ");
+        call.append("{ jclass _c = ").append(cachedClass(node.owner))
+                .append("; if (_c != NULL) { jmethodID _m = ")
+                .append(cachedMethod(node.owner, node.name, node.desc, isStaticCall, "_c"))
+                .append("; if (_m != NULL) { ");
         if (!"V".equals(returnType.getDescriptor())) {
             call.append("stack[").append(after - 1).append("].").append(CType.slot(returnType.getDescriptor())).append(" = ");
         }
@@ -1076,38 +1250,34 @@ public final class NativeMethodTranslator {
                     .append("].l, _m");
             this.appendArguments(call, argumentTypes, base + 1);
         }
-        call.append("); } (*env)->DeleteLocalRef(env, _c); } }");
+        call.append("); } } }");
         this.line(call.toString());
     }
 
     private void appendArguments(StringBuilder call, Type[] argumentTypes, int first) {
         for (int index = 0; index < argumentTypes.length; index++) {
-            String desc = argumentTypes[index].getDescriptor();
-            call.append(", (").append(jniArgCast(desc)).append(") stack[").append(first + index).append("].")
-                    .append(CType.slot(desc));
+            call.append(", ").append(jniArgExpr(argumentTypes[index].getDescriptor(), first + index));
         }
+    }
+
+    private static String jniArgExpr(String desc, int slotIdx) {
+        if (desc.charAt(0) == 'Z') {
+            return "(jboolean)(stack[" + slotIdx + "].i & 1)";
+        }
+        return "(" + jniArgCast(desc) + ") stack[" + slotIdx + "]." + CType.slot(desc);
     }
 
     private static String jniArgCast(String desc) {
         switch (desc.charAt(0)) {
-            case 'Z':
-                return "jboolean";
-            case 'B':
-                return "jbyte";
-            case 'C':
-                return "jchar";
-            case 'S':
-                return "jshort";
-            case 'I':
-                return "jint";
-            case 'J':
-                return "jlong";
-            case 'F':
-                return "jfloat";
-            case 'D':
-                return "jdouble";
-            default:
-                return "jobject";
+            case 'Z': return "jboolean";
+            case 'B': return "jbyte";
+            case 'C': return "jchar";
+            case 'S': return "jshort";
+            case 'I': return "jint";
+            case 'J': return "jlong";
+            case 'F': return "jfloat";
+            case 'D': return "jdouble";
+            default: return "jobject";
         }
     }
 
@@ -1139,16 +1309,13 @@ public final class NativeMethodTranslator {
             this.line("{ static const jchar _e[1] = {0}; stack[" + target + "].l = (*env)->NewString(env, _e, 0); }");
             return;
         }
-        int seed = ((value.hashCode() ^ (++this.stringSeedCounter * 0x9E37)) & 0xFFFF) | 1;
-        int mult = (((this.stringSeedCounter * 131) ^ 0x45D9) & 0xFFFF) | 1;
+        long key = this.meta.nextKey();
         this.out.append("    { static const jchar _s[").append(value.length()).append("] = {");
         for (int i = 0; i < value.length(); i++) {
-            if (i > 0) {
-                this.out.append(',');
-            }
+            if (i > 0) this.out.append(',');
             int ch = value.charAt(i);
             if (this.options.isStringObfuscationEnabled()) {
-                int mask = (seed + i * mult) & 0xFFFF;
+                int mask = (int) (NativeMetaPool.splitMix64(key ^ (long) i) & 0xFFFFL);
                 ch = (ch ^ mask) & 0xFFFF;
             }
             this.out.append(ch);
@@ -1156,7 +1323,7 @@ public final class NativeMethodTranslator {
         this.out.append("};\n");
         if (this.options.isStringObfuscationEnabled()) {
             this.out.append("      stack[").append(target).append("].l = kn_str_dec(env, _s, ")
-                    .append(value.length()).append(", ").append(seed).append("u, ").append(mult).append("u); }\n");
+                    .append(value.length()).append(", 0x").append(Long.toHexString(key)).append("ULL); }\n");
         } else {
             this.out.append("      stack[").append(target).append("].l = (*env)->NewString(env, _s, ")
                     .append(value.length()).append("); }\n");
@@ -1174,19 +1341,22 @@ public final class NativeMethodTranslator {
             case Type.FLOAT:
             case Type.DOUBLE: {
                 String wrapper = wrapperClass(type.getSort());
-                this.line("{ jclass _w = " + findClass(wrapper) + "; if (_w != NULL) { stack[" + target
-                        + "].l = (*env)->GetStaticObjectField(env, _w, (*env)->GetStaticFieldID(env, _w, \"TYPE\", \"Ljava/lang/Class;\")); (*env)->DeleteLocalRef(env, _w); } }");
+                String fid = cachedField(wrapper, "TYPE", "Ljava/lang/Class;", true, "_w");
+                this.line("{ jclass _w = " + cachedClass(wrapper) + "; if (_w != NULL) { jfieldID _f = " + fid
+                        + "; if (_f != NULL) stack[" + target + "].l = (*env)->GetStaticObjectField(env, _w, _f); } }");
                 return;
             }
-            case Type.VOID:
-                this.line("{ jclass _w = " + findClass("java/lang/Void") + "; if (_w != NULL) { stack[" + target
-                        + "].l = (*env)->GetStaticObjectField(env, _w, (*env)->GetStaticFieldID(env, _w, \"TYPE\", \"Ljava/lang/Class;\")); (*env)->DeleteLocalRef(env, _w); } }");
+            case Type.VOID: {
+                String fid = cachedField("java/lang/Void", "TYPE", "Ljava/lang/Class;", true, "_w");
+                this.line("{ jclass _w = " + cachedClass("java/lang/Void") + "; if (_w != NULL) { jfieldID _f = " + fid
+                        + "; if (_f != NULL) stack[" + target + "].l = (*env)->GetStaticObjectField(env, _w, _f); } }");
                 return;
+            }
             case Type.ARRAY:
-                this.line("stack[" + target + "].l = (*env)->FindClass(env, \"" + escape(type.getDescriptor()) + "\");");
+                this.line("stack[" + target + "].l = " + cachedClass(type.getDescriptor()) + ";");
                 return;
             default:
-                this.line("stack[" + target + "].l = (*env)->FindClass(env, \"" + escape(type.getInternalName()) + "\");");
+                this.line("stack[" + target + "].l = " + cachedClass(type.getInternalName()) + ";");
                 return;
         }
     }
@@ -1227,29 +1397,40 @@ public final class NativeMethodTranslator {
     }
 
     private void branch(String condition, AbstractInsnNode node) {
-        this.line("if (" + condition + ") goto L" + this.indexes.get(((JumpInsnNode) node).label) + ";");
+        int targetIdx = this.indexes.get(((JumpInsnNode) node).label);
+        this.line("if (" + condition + ") " + this.jumpToLabel(targetIdx));
     }
 
     private String compare(int before, String operator) {
         return "stack[" + (before - 2) + "].i " + operator + " stack[" + (before - 1) + "].i";
     }
 
+    private static String cIntCase(int value) {
+        return value == Integer.MIN_VALUE ? "INT32_MIN" : Integer.toString(value);
+    }
+
     private void emitTableSwitch(TableSwitchInsnNode node, int before) {
         this.out.append("    switch (stack[").append(before - 1).append("].i) {\n");
         for (int index = 0; index < node.labels.size(); index++) {
-            this.out.append("        case ").append(node.min + index).append(": goto L")
-                    .append(this.indexes.get(node.labels.get(index))).append(";\n");
+            this.out.append("        case ").append(cIntCase(node.min + index)).append(": ")
+                    .append(this.jumpToLabel(this.indexes.get(node.labels.get(index)))).append('\n');
         }
-        this.out.append("        default: goto L").append(this.indexes.get(node.dflt)).append(";\n    }\n");
+        this.out.append("        default: ").append(this.jumpToLabel(this.indexes.get(node.dflt))).append("\n    }\n");
+        if (this.flattened) {
+            this.line("break;");
+        }
     }
 
     private void emitLookupSwitch(LookupSwitchInsnNode node, int before) {
         this.out.append("    switch (stack[").append(before - 1).append("].i) {\n");
         for (int index = 0; index < node.keys.size(); index++) {
-            this.out.append("        case ").append(node.keys.get(index)).append(": goto L")
-                    .append(this.indexes.get(node.labels.get(index))).append(";\n");
+            this.out.append("        case ").append(cIntCase(node.keys.get(index))).append(": ")
+                    .append(this.jumpToLabel(this.indexes.get(node.labels.get(index)))).append('\n');
         }
-        this.out.append("        default: goto L").append(this.indexes.get(node.dflt)).append(";\n    }\n");
+        this.out.append("        default: ").append(this.jumpToLabel(this.indexes.get(node.dflt))).append("\n    }\n");
+        if (this.flattened) {
+            this.line("break;");
+        }
     }
 
     private void emitStackManip(int opcode, int before, StackFlow.State state) {
@@ -1371,6 +1552,17 @@ public final class NativeMethodTranslator {
     }
 
     private static String escape(String value) {
-        return value.replace("\\", "\\\\").replace("\"", "\\\"");
+        StringBuilder sb = new StringBuilder(value.length());
+        for (int i = 0; i < value.length(); i++) {
+            char c = value.charAt(i);
+            if (c == '\\') sb.append("\\\\");
+            else if (c == '"') sb.append("\\\"");
+            else if (c == '\n') sb.append("\\n");
+            else if (c == '\r') sb.append("\\r");
+            else if (c == '\t') sb.append("\\t");
+            else if (c >= 32 && c < 127) sb.append(c);
+            else sb.append(String.format("\\x%02x", c & 0xFF));
+        }
+        return sb.toString();
     }
 }
