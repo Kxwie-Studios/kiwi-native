@@ -41,6 +41,7 @@ public final class NativeCompiler {
     public enum Kind {
         ZIG,
         MSVC_VCVARS,
+        MSVC_CL,
         CLANG,
         GCC
     }
@@ -117,6 +118,9 @@ public final class NativeCompiler {
         if (name.contains("vcvars")) {
             return new NativeCompiler(Kind.MSVC_VCVARS, path);
         }
+        if (name.equals("cl.exe") || name.equals("cl")) {
+            return new NativeCompiler(Kind.MSVC_CL, path);
+        }
         if (name.contains("clang")) {
             return new NativeCompiler(Kind.CLANG, path);
         }
@@ -143,7 +147,7 @@ public final class NativeCompiler {
             throw new IOException("Could not locate JDK JNI headers (jni.h) under JAVA_HOME or java.home");
         }
 
-        if (this.kind == Kind.MSVC_VCVARS) {
+        if (this.kind == Kind.MSVC_VCVARS || this.kind == Kind.MSVC_CL) {
             List<String> command = buildMsvcCommand(cFiles, outputLib, workDir, options, includes);
             runCommand(command, workDir, target);
         } else if (cFiles.size() <= 1) {
@@ -343,7 +347,10 @@ public final class NativeCompiler {
     ) throws IOException {
         Path script = workDir.resolve("build_msvc.cmd");
         StringBuilder cl = new StringBuilder();
-        cl.append("cl.exe /nologo /utf-8 /std:c11 /LD /MT ");
+        String clExe = this.kind == Kind.MSVC_CL
+                ? "\"" + escapeBatchPath(this.executable.toString()) + "\""
+                : "cl.exe";
+        cl.append(clExe).append(" /nologo /utf-8 /std:c11 /LD /MT ");
         if (cFiles.size() > 1) {
             cl.append("/MP ");
         }
@@ -358,11 +365,23 @@ public final class NativeCompiler {
         cl.append("/Fe:\"").append(escapeBatchPath(outputLib.toString())).append("\" ");
         cl.append("/link /OPT:REF /OPT:ICF");
 
-        String batch = "@echo off\r\n"
-                + "call \"" + escapeBatchPath(this.executable.toString()) + "\" >nul\r\n"
-                + "if errorlevel 1 exit /b 1\r\n"
-                + cl + "\r\n";
-        Files.writeString(script, batch, StandardCharsets.UTF_8);
+        StringBuilder batch = new StringBuilder();
+        batch.append("@echo off\r\n");
+        if (this.kind == Kind.MSVC_VCVARS) {
+            batch.append("call \"").append(escapeBatchPath(this.executable.toString())).append("\" >nul\r\n");
+            batch.append("if errorlevel 1 exit /b 1\r\n");
+        } else {
+            String incEnv = System.getenv("INCLUDE");
+            if (incEnv == null || incEnv.isBlank()) {
+                Path vcvars = findMsvcVcvars();
+                if (vcvars != null) {
+                    batch.append("call \"").append(escapeBatchPath(vcvars.toString())).append("\" >nul\r\n");
+                    batch.append("if errorlevel 1 exit /b 1\r\n");
+                }
+            }
+        }
+        batch.append(cl).append("\r\n");
+        Files.writeString(script, batch.toString(), StandardCharsets.UTF_8);
 
         return List.of("cmd.exe", "/c", script.toString());
     }

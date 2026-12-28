@@ -234,7 +234,7 @@ class KiwiNativeTest {
         assertTrue(summary.rawPayloadBytes > 0);
         assertTrue(summary.compressedPayloadBytes > 0);
 
-        verifyTransformedJarBytecode(outputJar, summary.payloadEntryPath, summary.loaderMethodName);
+        verifyTransformedJarBytecode(outputJar, summary.payloadEntryPath, summary.loaderMethodName, summary.loaderClassPath);
 
         Map<String, Object> baseline = runFixtureSuite(inputJar);
         Map<String, Object> nativized = runFixtureSuite(outputJar);
@@ -301,6 +301,59 @@ class KiwiNativeTest {
         Path zeroCfgOut = tempDir.resolve("fixture-zero-cfg.jar");
         assertEquals(0, KiwiNativeMain.run(new String[]{inputJar.toString(), zeroCfgOut.toString()}));
         assertEquals(baseline.get("concat"), runFixtureSuite(zeroCfgOut).get("concat"));
+
+        // Verify two independently nativized JARs coexist in the same URLClassLoader (relocated loader packages)
+        try (URLClassLoader dualLoader = new URLClassLoader(
+                new URL[]{outputJar.toUri().toURL(), cliOut.toUri().toURL()},
+                ClassLoader.getPlatformClassLoader())) {
+            Class<?> h = Class.forName("fixture.NativeHarness", true, dualLoader);
+            @SuppressWarnings("unchecked")
+            Map<String, Object> dual = (Map<String, Object>) h.getMethod("runAll").invoke(null);
+            assertEquals(baseline.get("strings"), dual.get("strings"));
+        }
+
+        // Verify JDK 17+ RuntimeMXBean antiDebug actually blocks a child JVM with -agentlib:jdwp
+        String javaBin = Path.of(System.getProperty("java.home"), "bin",
+                Platform.currentHost().name().startsWith("WINDOWS_") ? "java.exe" : "java").toString();
+        Path probeSrc = tempDir.resolve("AntiDebugProbe.java");
+        Files.writeString(probeSrc, """
+                public class AntiDebugProbe {
+                    public static void main(String[] args) throws Exception {
+                        fixture.NativeHarness.runAll();
+                    }
+                }
+                """, StandardCharsets.UTF_8);
+        Path probeOut = Files.createDirectories(tempDir.resolve("probe-classes"));
+        JavaCompiler jc = ToolProvider.getSystemJavaCompiler();
+        assertEquals(0, jc.run(null, null, null,
+                "-cp", outputJar.toString(), "-d", probeOut.toString(), probeSrc.toString()));
+        ProcessBuilder pb = new ProcessBuilder(
+                javaBin,
+                "-agentlib:jdwp=transport=dt_socket,server=y,suspend=n,address=127.0.0.1:0",
+                "-cp", probeOut + java.io.File.pathSeparator + outputJar,
+                "AntiDebugProbe"
+        );
+        pb.redirectErrorStream(true);
+        Process child = pb.start();
+        String childOut = new String(child.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
+        int childRc = child.waitFor();
+        assertTrue(childRc != 0, "Expected antiDebug to reject -agentlib:jdwp child JVM, output:\n" + childOut);
+        assertTrue(childOut.toLowerCase().contains("debug") || childOut.contains("UnsatisfiedLinkError"),
+                "Expected debugger rejection error, got:\n" + childOut);
+    }
+
+    @Test
+    void recognizesMsvcClExeAndRegexDotDescriptors(@TempDir Path tmp) throws Exception {
+        Path fakeCl = Files.writeString(tmp.resolve("cl.exe"), "");
+        NativeCompiler detected = NativeCompiler.detect(fakeCl);
+        assertNotNull(detected);
+        assertEquals(NativeCompiler.Kind.MSVC_CL, detected.kind());
+
+        MethodMatcher dotDesc = new MethodMatcher("com/example/App", "f", "\\(Ljava.lang.String;\\)V");
+        assertTrue(dotDesc.matches("com/example/App", "f", "(Ljava/lang/String;)V"));
+        MethodMatcher literalDesc = new MethodMatcher("com/example/App", "f", "(Ljava/lang/String;)V");
+        assertTrue(literalDesc.matches("com/example/App", "f", "(Ljava/lang/String;)V"));
+        assertFalse(literalDesc.matches("com/example/App", "f", "(I)V"));
     }
 
     @Test
@@ -311,7 +364,7 @@ class KiwiNativeTest {
         assertEquals(2, KiwiNativeMain.run(new String[]{"--unknown-flag"}));
     }
 
-    private static void verifyTransformedJarBytecode(Path outputJar, String payloadPath, String loaderMethod) throws IOException {
+    private static void verifyTransformedJarBytecode(Path outputJar, String payloadPath, String loaderMethod, String loaderClassPath) throws IOException {
         boolean hasPayload = false;
         boolean hasLoader = false;
         boolean fixtureNativeChecked = false;
@@ -329,7 +382,7 @@ class KiwiNativeTest {
                     assertFalse(ascii.contains("KIWI_SECRET_TOKEN_7741"), "Plaintext string leaked into payload");
                     assertFalse(ascii.contains("java/lang/StringBuilder"), "Plaintext JNI class name leaked into payload");
                     assertFalse(ascii.contains("intEdgeCases"), "Plaintext JNINativeMethod name leaked into payload");
-                } else if ("dev/kxwie/studios/kiwinative/loader/KiwiNativeLoader.class".equals(name)) {
+                } else if (loaderClassPath.equals(name)) {
                     hasLoader = true;
                 } else if ("fixture/NativeHarness.class".equals(name)) {
                     ClassNode cn = new ClassNode();

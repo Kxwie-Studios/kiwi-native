@@ -45,6 +45,7 @@ public final class Rewriter {
         public final int compressedPayloadBytes;
         public final String payloadEntryPath;
         public final String loaderMethodName;
+        public final String loaderClassPath;
 
         RewriteSummary(
                 int nativizedClasses,
@@ -52,7 +53,8 @@ public final class Rewriter {
                 int rawPayloadBytes,
                 int compressedPayloadBytes,
                 String payloadEntryPath,
-                String loaderMethodName
+                String loaderMethodName,
+                String loaderClassPath
         ) {
             this.nativizedClasses = nativizedClasses;
             this.nativizedMethods = nativizedMethods;
@@ -60,6 +62,7 @@ public final class Rewriter {
             this.compressedPayloadBytes = compressedPayloadBytes;
             this.payloadEntryPath = payloadEntryPath;
             this.loaderMethodName = loaderMethodName;
+            this.loaderClassPath = loaderClassPath;
         }
     }
 
@@ -91,6 +94,9 @@ public final class Rewriter {
         String randomTag = String.format(Locale.ROOT, "%08x", meta.nextInt());
         String loaderMethodName = "$kn_" + randomTag;
         String payloadEntryPath = "META-INF/.kn_" + randomTag + ".bin";
+        String loaderPackagePrefix = "dev/kxwie/studios/kiwinative/rt_" + randomTag + "/";
+        String loaderInternalName = loaderPackagePrefix + "KiwiNativeLoader";
+        String loaderClassPath = loaderInternalName + ".class";
 
         int classIndex = 0;
         int totalMethods = 0;
@@ -105,7 +111,7 @@ public final class Rewriter {
                 byte[] bytes = readAll(jar.getInputStream(entry));
                 if (name.endsWith(".class") && !name.startsWith("META-INF/versions/")) {
                     ClassNativizer.Result result = ClassNativizer.nativize(
-                            name, bytes, classIndex++, config, meta, loaderMethodName);
+                            name, bytes, classIndex++, config, meta, loaderMethodName, loaderInternalName);
                     if (result.nativized() && result.internalName != null && seenInternalNames.add(result.internalName)) {
                         entries.put(name, result.bytes);
                         Log.debug("Nativized <" + result.internalName + "> (" + result.registrations.size() + " method(s))");
@@ -123,7 +129,7 @@ public final class Rewriter {
         if (units.isEmpty()) {
             Log.warn("No eligible methods matched configuration; copying input JAR without native payload.");
             repackage(output, entries, null, null, manifest);
-            return new RewriteSummary(0, 0, 0, 0, null, loaderMethodName);
+            return new RewriteSummary(0, 0, 0, 0, null, loaderMethodName, null);
         }
 
         List<Path> cFiles = writeCompilationUnits(workDir, units, meta, loaderMethodName, config.options(), totalMethods);
@@ -157,11 +163,11 @@ public final class Rewriter {
 
         int embeddedFlags = (config.options().isAntiDebugEnabled() ? 1 : 0)
                 | (config.options().isNativeIntegrityEnabled() ? 2 : 0);
-        entries.putAll(LoaderResources.load(layout.toString(), embeddedFlags, payloadEntryPath));
+        entries.putAll(LoaderResources.load(layout.toString(), embeddedFlags, payloadEntryPath, loaderPackagePrefix));
 
         repackage(output, entries, payloadEntryPath, compressed, manifest);
         return new RewriteSummary(units.size(), totalMethods, rawConcat.length, compressed.length,
-                payloadEntryPath, loaderMethodName);
+                payloadEntryPath, loaderMethodName, loaderClassPath);
     }
 
     private static List<Path> writeCompilationUnits(
@@ -313,11 +319,13 @@ public final class Rewriter {
         return "#ifndef KN_RUNTIME_H\n#define KN_RUNTIME_H\n"
                 + emitIncludes(options)
                 + "extern volatile uint32_t kn_flow_mask;\n"
+                + "extern uint64_t kn_rt_load(void);\n"
                 + "extern uint64_t kn_sm64(uint64_t x);\n"
                 + "extern void kn_wipe(void *ptr, size_t n);\n"
                 + "extern char *kn_meta_dec(uint32_t id, char *sbuf, size_t scap, size_t *out_len);\n"
                 + "extern void kn_meta_free(char *p, char *sbuf, size_t len);\n"
                 + "extern jclass kn_cls(JNIEnv *env, uint32_t slot, uint32_t name_id);\n"
+                + "extern void kn_cls_rel(JNIEnv *env, uint32_t slot, jclass cls);\n"
                 + "extern jmethodID kn_mid(JNIEnv *env, uint32_t slot, jclass cls, uint32_t name_id, uint32_t desc_id, int is_static);\n"
                 + "extern jfieldID kn_fid(JNIEnv *env, uint32_t slot, jclass cls, uint32_t name_id, uint32_t desc_id, int is_static);\n"
                 + "extern void kn_throw(JNIEnv *env, uint32_t cls_slot, uint32_t cls_name_id, const char *msg);\n"
@@ -413,8 +421,9 @@ public final class Rewriter {
                 .append("        kn_throw(env, ").append(s.oomSlot).append("u, ").append(s.oomNameId).append("u, \"\");\n")
                 .append("        return NULL;\n")
                 .append("    }\n")
+                .append("    uint64_t eff_key = key ^ kn_rt_load();\n")
                 .append("    for (jsize i = 0; i < len; i++) {\n")
-                .append("        uint16_t m = (uint16_t)(kn_sm64(key ^ (uint64_t)i) & 0xFFFFu);\n")
+                .append("        uint16_t m = (uint16_t)(kn_sm64(eff_key ^ (uint64_t)i) & 0xFFFFu);\n")
                 .append("        buf[i] = (jchar)(enc[i] ^ m);\n")
                 .append("    }\n")
                 .append("    jstring res = (*env)->NewString(env, buf, len);\n")
@@ -428,7 +437,11 @@ public final class Rewriter {
                 .append("    for (int j = 0; j < scount; j++) if (((smask >> j) & 1ULL) && stk[j].l != NULL) live++;\n")
                 .append("    if (live == 0) {\n")
                 .append("        (*env)->PopLocalFrame(env, NULL);\n")
-                .append("        (*env)->PushLocalFrame(env, 128);\n")
+                .append("        if ((*env)->PushLocalFrame(env, 128) < 0) {\n")
+                .append("            (*env)->ExceptionClear(env);\n")
+                .append("            (*env)->PushLocalFrame(env, 16);\n")
+                .append("            kn_throw(env, ").append(s.oomSlot).append("u, ").append(s.oomNameId).append("u, \"\");\n")
+                .append("        }\n")
                 .append("        return;\n")
                 .append("    }\n")
                 .append("    jclass oc = kn_cls(env, ").append(s.objSlot).append("u, ").append(s.objNameId).append("u);\n")
@@ -438,10 +451,19 @@ public final class Rewriter {
                 .append("    int idx = 0;\n")
                 .append("    for (int i = 0; i < lcount; i++) if (lref[i] && locals[i].l != NULL) (*env)->SetObjectArrayElement(env, snap, idx++, locals[i].l);\n")
                 .append("    for (int j = 0; j < scount; j++) if (((smask >> j) & 1ULL) && stk[j].l != NULL) (*env)->SetObjectArrayElement(env, snap, idx++, stk[j].l);\n")
+                .append("    if ((*env)->ExceptionCheck(env)) { (*env)->DeleteLocalRef(env, snap); return; }\n")
                 .append("    jobjectArray gsnap = (jobjectArray)(*env)->NewGlobalRef(env, snap);\n")
+                .append("    (*env)->DeleteLocalRef(env, snap);\n")
                 .append("    if (gsnap == NULL) return;\n")
+                .append("    jint cap = (jint)(live + 128);\n")
                 .append("    (*env)->PopLocalFrame(env, NULL);\n")
-                .append("    if ((*env)->PushLocalFrame(env, 128) < 0) { (*env)->DeleteGlobalRef(env, gsnap); return; }\n")
+                .append("    if ((*env)->PushLocalFrame(env, cap) < 0) {\n")
+                .append("        (*env)->ExceptionClear(env);\n")
+                .append("        (*env)->PushLocalFrame(env, 16);\n")
+                .append("        (*env)->DeleteGlobalRef(env, gsnap);\n")
+                .append("        kn_throw(env, ").append(s.oomSlot).append("u, ").append(s.oomNameId).append("u, \"\");\n")
+                .append("        return;\n")
+                .append("    }\n")
                 .append("    idx = 0;\n")
                 .append("    for (int i = 0; i < lcount; i++) if (lref[i] && locals[i].l != NULL) locals[i].l = (*env)->GetObjectArrayElement(env, gsnap, idx++);\n")
                 .append("    for (int j = 0; j < scount; j++) if (((smask >> j) & 1ULL) && stk[j].l != NULL) stk[j].l = (*env)->GetObjectArrayElement(env, gsnap, idx++);\n")
@@ -539,13 +561,12 @@ public final class Rewriter {
                 .append("}\n\n")
                 .append("JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM *vm, void *reserved) {\n")
                 .append("    (void)vm; (void)reserved;\n")
-                .append("    int dbg = kn_native_debugger_present();\n")
-                .append("    if (dbg) return JNI_ERR;\n")
+                .append("    volatile int dbg = kn_native_debugger_present();\n")
                 .append("    uint64_t rt = 0x").append(Long.toHexString(meta.runtimeXor()))
                 .append("ULL ^ ((uint64_t)(uint32_t)dbg * 0x9E3779B97F4A7C15ULL);\n")
                 .append("    kn_u64_store(&kn_rt_key, rt);\n")
                 .append("    kn_flow_mask = ").append(Integer.toUnsignedString(meta.flowMask())).append("u ^ (uint32_t)dbg;\n")
-                .append("    return JNI_VERSION_1_8;\n")
+                .append("    return dbg ? JNI_ERR : JNI_VERSION_1_8;\n")
                 .append("}\n\n")
                 .append("JNIEXPORT void JNICALL JNI_OnUnload(JavaVM *vm, void *reserved) {\n")
                 .append("    (void)reserved;\n")
@@ -606,7 +627,11 @@ public final class Rewriter {
                 if (i > 0) out.append(',');
                 out.append("(void *)&").append(unit.registrations.get(i).functionName);
             }
-            out.append("};\n    kn_reg_batch(env, clazz, nids, dids, fns, ").append(n).append(");\n");
+            out.append("};\n    if (!kn_reg_batch(env, clazz, nids, dids, fns, ").append(n)
+                    .append(") && !(*env)->ExceptionCheck(env)) {\n")
+                    .append("        jclass ule = (*env)->FindClass(env, \"java/lang/UnsatisfiedLinkError\");\n")
+                    .append("        if (ule != NULL) { (*env)->ThrowNew(env, ule, \"RegisterNatives failed\"); (*env)->DeleteLocalRef(env, ule); }\n")
+                    .append("    }\n");
         }
         out.append("}\n\n");
     }

@@ -250,9 +250,11 @@ public final class KiwiNativeLoader extends InputStream {
     private static boolean hasDebugAgent() {
         try {
             Class<?> mgmt = Class.forName("java.lang.management.ManagementFactory");
+            Class<?> rtMxBean = Class.forName("java.lang.management.RuntimeMXBean");
             Method getMx = mgmt.getMethod("getRuntimeMXBean");
             Object bean = getMx.invoke(null);
-            Method getArgs = bean.getClass().getMethod("getInputArguments");
+            if (bean == null) return false;
+            Method getArgs = rtMxBean.getMethod("getInputArguments");
             List<String> args = (List<String>) getArgs.invoke(bean);
             if (args == null) return false;
             for (String arg : args) {
@@ -307,12 +309,16 @@ public final class KiwiNativeLoader extends InputStream {
     private static File createExtractFile(String ext, boolean useFallback) throws IOException {
         File baseDir;
         if (!useFallback) {
-            baseDir = new File(System.getProperty("java.io.tmpdir", "."), "kn-rt-" + Math.abs(System.getProperty("user.name", "u").hashCode()));
+            String userTag = Integer.toUnsignedString(System.getProperty("user.name", "u").hashCode(), 16);
+            baseDir = new File(System.getProperty("java.io.tmpdir", "."), "kn-rt-" + userTag);
         } else {
             baseDir = new File(System.getProperty("user.home", "."), ".cache/kiwi-native");
         }
-        if (!baseDir.exists()) {
-            baseDir.mkdirs();
+        if (baseDir.exists() && !baseDir.isDirectory()) {
+            throw new IOException("Extraction path is not a directory: " + baseDir);
+        }
+        if (!baseDir.exists() && !baseDir.mkdirs() && !baseDir.isDirectory()) {
+            throw new IOException("Failed to create extraction directory: " + baseDir);
         }
         restrictPosixPermissions(baseDir);
         sweepStaleTemps(baseDir);

@@ -60,7 +60,21 @@ public final class ClassNativizer {
     public static Result nativize(
             String entryName, byte[] bytes, int classIndex, Config config, NativeMetaPool meta, String loaderMethodName
     ) {
+        return nativize(entryName, bytes, classIndex, config, meta, loaderMethodName, LOADER);
+    }
+
+    public static Result nativize(
+            String entryName,
+            byte[] bytes,
+            int classIndex,
+            Config config,
+            NativeMetaPool meta,
+            String loaderMethodName,
+            String loaderInternalName
+    ) {
+        String effectiveLoader = (loaderInternalName == null || loaderInternalName.isBlank()) ? LOADER : loaderInternalName;
         if (entryName.startsWith(LOADER_PREFIX)
+                || entryName.startsWith("dev/kxwie/studios/kiwinative/rt_")
                 || entryName.startsWith("META-INF/versions/")
                 || entryName.endsWith("module-info.class")
                 || entryName.endsWith("package-info.class")) {
@@ -198,7 +212,7 @@ public final class ClassNativizer {
         }
 
         InsnList prefix = new InsnList();
-        prefix.add(new MethodInsnNode(Opcodes.INVOKESTATIC, LOADER, "init", "()V", false));
+        prefix.add(new MethodInsnNode(Opcodes.INVOKESTATIC, effectiveLoader, "init", "()V", false));
         prefix.add(new MethodInsnNode(Opcodes.INVOKESTATIC, node.name, loaderMethodName, "()V", false));
         clinit.instructions.insert(prefix);
 

@@ -395,7 +395,7 @@ public final class NativeMethodTranslator {
 
     private String jumpToLabel(int labelIndex, int fromIndex) {
         String compact = "";
-        if (fromIndex >= 0 && labelIndex <= fromIndex) {
+        if (fromIndex >= 0 && (labelIndex <= fromIndex || this.flattened)) {
             StackFlow.State targetState = labelIndex < this.states.length ? this.states[labelIndex] : null;
             if (targetState != null && targetState.height() <= 64) {
                 compact = "if (_kn_allocs >= 48u && !(*env)->ExceptionCheck(env)) { "
@@ -440,9 +440,12 @@ public final class NativeMethodTranslator {
                 hasCatchAll = true;
                 break;
             }
+            int ecSlot = this.meta.classSlot(entry.exceptionType);
             this.out.append("        { jclass _ec = ").append(cachedClass(entry.exceptionType)).append("; ")
-                    .append("if ((*env)->ExceptionCheck(env)) { ").append(popDefaultReturn()).append(" } ")
-                    .append("if (_ec != NULL && (*env)->IsInstanceOf(env, ").append(exVar).append(", _ec)) { ")
+                    .append("if ((*env)->ExceptionCheck(env)) { kn_cls_rel(env, ").append(ecSlot).append("u, _ec); ").append(popDefaultReturn()).append(" } ")
+                    .append("int _hm = (_ec != NULL && (*env)->IsInstanceOf(env, ").append(exVar).append(", _ec)) ? 1 : 0; ")
+                    .append("kn_cls_rel(env, ").append(ecSlot).append("u, _ec); ")
+                    .append("if (_hm) { ")
                     .append("stack[0].l = ").append(exVar).append("; ").append(jumpToLabel(entry.handlerIndex)).append(" } }\n");
         }
         if (!hasCatchAll) {
@@ -613,8 +616,11 @@ public final class NativeMethodTranslator {
             case Opcodes.DSTORE: {
                 int v = ((VarInsnNode) node).var;
                 String member = memberOf(loadOf(opcode));
+                String clearHi = ((opcode == Opcodes.LSTORE || opcode == Opcodes.DSTORE) && v + 1 < this.localCount)
+                        ? (" _lref[" + (v + 1) + "] = 0;")
+                        : "";
                 this.line("local[" + v + "]." + member + " = stack[" + (before - 1) + "]." + member
-                        + "; _lref[" + v + "] = " + (opcode == Opcodes.ASTORE ? "1;" : "0;"));
+                        + "; _lref[" + v + "] = " + (opcode == Opcodes.ASTORE ? "1;" : "0;") + clearHi);
                 return;
             }
             case Opcodes.ARRAYLENGTH:
@@ -971,10 +977,13 @@ public final class NativeMethodTranslator {
                 }
                 return;
             }
-            case Opcodes.NEW:
-                this.line("{ jclass _c = " + cachedClass(((TypeInsnNode) node).desc)
-                        + "; if (_c != NULL) { stack[" + (after - 1) + "].l = (*env)->AllocObject(env, _c); _kn_allocs++; } }");
+            case Opcodes.NEW: {
+                String desc = ((TypeInsnNode) node).desc;
+                int cSlot = this.meta.classSlot(desc);
+                this.line("{ jclass _c = " + cachedClass(desc)
+                        + "; if (_c != NULL) { stack[" + (after - 1) + "].l = (*env)->AllocObject(env, _c); _kn_allocs++; kn_cls_rel(env, " + cSlot + "u, _c); } }");
                 return;
+            }
             case Opcodes.NEWARRAY:
                 this.line("if (stack[" + (before - 1) + "].i < 0) { "
                         + throwCall("java/lang/NegativeArraySizeException", "") + "; }");
@@ -982,26 +991,32 @@ public final class NativeMethodTranslator {
                 this.line("stack[" + (after - 1) + "].l = (*env)->New" + newArraySuffix(((IntInsnNode) node).operand)
                         + "Array(env, stack[" + (before - 1) + "].i); _kn_allocs++;");
                 return;
-            case Opcodes.ANEWARRAY:
+            case Opcodes.ANEWARRAY: {
+                String desc = ((TypeInsnNode) node).desc;
+                int cSlot = this.meta.classSlot(desc);
                 this.line("if (stack[" + (before - 1) + "].i < 0) { "
                         + throwCall("java/lang/NegativeArraySizeException", "") + "; }");
                 this.emitExceptionCheck(index);
-                this.line("{ jclass _c = " + cachedClass(((TypeInsnNode) node).desc)
+                this.line("{ jclass _c = " + cachedClass(desc)
                         + "; if (_c != NULL) { stack[" + (after - 1) + "].l = (*env)->NewObjectArray(env, stack["
-                        + (before - 1) + "].i, _c, NULL); _kn_allocs++; } }");
+                        + (before - 1) + "].i, _c, NULL); _kn_allocs++; kn_cls_rel(env, " + cSlot + "u, _c); } }");
                 return;
+            }
             case Opcodes.MULTIANEWARRAY:
                 this.emitMultiANewArray((MultiANewArrayInsnNode) node, before, after);
                 return;
             case Opcodes.CHECKCAST:
                 this.emitCheckCast((TypeInsnNode) node, before, index);
                 return;
-            case Opcodes.INSTANCEOF:
-                this.line("{ jclass _c = " + cachedClass(((TypeInsnNode) node).desc)
+            case Opcodes.INSTANCEOF: {
+                String desc = ((TypeInsnNode) node).desc;
+                int cSlot = this.meta.classSlot(desc);
+                this.line("{ jclass _c = " + cachedClass(desc)
                         + "; stack[" + (after - 1) + "].i = (stack[" + (before - 1)
                         + "].l != NULL && _c != NULL && (*env)->IsInstanceOf(env, stack[" + (before - 1)
-                        + "].l, _c)) ? 1 : 0; }");
+                        + "].l, _c)) ? 1 : 0; kn_cls_rel(env, " + cSlot + "u, _c); }");
                 return;
+            }
             case Opcodes.MONITORENTER:
                 this.emitNullCheck(before - 1, index);
                 this.line("(*env)->MonitorEnter(env, stack[" + (before - 1) + "].l);");
@@ -1064,9 +1079,11 @@ public final class NativeMethodTranslator {
         if ("java/lang/Object".equals(node.desc)) {
             return;
         }
+        int cSlot = this.meta.classSlot(node.desc);
         this.line("{ jclass _c = " + cachedClass(node.desc) + "; if (stack[" + (before - 1)
                 + "].l != NULL && _c != NULL && !(*env)->IsInstanceOf(env, stack[" + (before - 1)
-                + "].l, _c)) { " + throwCall("java/lang/ClassCastException", "") + "; } }");
+                + "].l, _c)) { kn_cls_rel(env, " + cSlot + "u, _c); " + throwCall("java/lang/ClassCastException", "")
+                + "; } else { kn_cls_rel(env, " + cSlot + "u, _c); } }");
         this.emitExceptionCheck(index);
     }
 
@@ -1081,29 +1098,30 @@ public final class NativeMethodTranslator {
         boolean isStaticField = opcode == Opcodes.GETSTATIC || opcode == Opcodes.PUTSTATIC;
         boolean refResult = StackFlow.kind(node.desc) == StackFlow.REF;
         String clsExpr = cachedClass(node.owner);
+        int cSlot = this.meta.classSlot(node.owner);
         String fidExpr = cachedField(node.owner, node.name, node.desc, isStaticField, "_c");
         switch (opcode) {
             case Opcodes.GETSTATIC:
                 this.line("{ jclass _c = " + clsExpr + "; if (_c != NULL) { jfieldID _f = " + fidExpr
                         + "; if (_f != NULL) { stack[" + (after - 1) + "]." + slot + " = (*env)->GetStatic"
-                        + accessor + "Field(env, _c, _f);" + (refResult ? " _kn_allocs++;" : "") + " } } }");
+                        + accessor + "Field(env, _c, _f);" + (refResult ? " _kn_allocs++;" : "") + " } kn_cls_rel(env, " + cSlot + "u, _c); } }");
                 return;
             case Opcodes.PUTSTATIC:
                 this.line("{ jclass _c = " + clsExpr + "; if (_c != NULL) { jfieldID _f = " + fidExpr
                         + "; if (_f != NULL) (*env)->SetStatic" + accessor + "Field(env, _c, _f, "
-                        + jniArgExpr(node.desc, before - 1) + "); } }");
+                        + jniArgExpr(node.desc, before - 1) + "); kn_cls_rel(env, " + cSlot + "u, _c); } }");
                 return;
             case Opcodes.GETFIELD:
                 this.emitNullCheck(before - 1, index);
                 this.line("{ jclass _c = " + clsExpr + "; if (_c != NULL) { jfieldID _f = " + fidExpr
                         + "; if (_f != NULL) { stack[" + (after - 1) + "]." + slot + " = (*env)->Get"
-                        + accessor + "Field(env, stack[" + (before - 1) + "].l, _f);" + (refResult ? " _kn_allocs++;" : "") + " } } }");
+                        + accessor + "Field(env, stack[" + (before - 1) + "].l, _f);" + (refResult ? " _kn_allocs++;" : "") + " } kn_cls_rel(env, " + cSlot + "u, _c); } }");
                 return;
             case Opcodes.PUTFIELD:
                 this.emitNullCheck(before - 2, index);
                 this.line("{ jclass _c = " + clsExpr + "; if (_c != NULL) { jfieldID _f = " + fidExpr
                         + "; if (_f != NULL) (*env)->Set" + accessor + "Field(env, stack[" + (before - 2)
-                        + "].l, _f, " + jniArgExpr(node.desc, before - 1) + "); } }");
+                        + "].l, _f, " + jniArgExpr(node.desc, before - 1) + "); kn_cls_rel(env, " + cSlot + "u, _c); } }");
                 return;
             default:
                 return;
@@ -1234,8 +1252,9 @@ public final class NativeMethodTranslator {
         }
         this.out.append("};\n");
         if (this.options.isStringObfuscationEnabled()) {
+            long rtMasked = key ^ this.meta.runtimeXor();
             this.out.append("                  jstring _frag = kn_str_dec(env, _cs, ").append(value.length())
-                    .append(", 0x").append(Long.toHexString(key)).append("ULL, 0);\n");
+                    .append(", 0x").append(Long.toHexString(rtMasked)).append("ULL, 0);\n");
         } else {
             this.out.append("                  jstring _frag = (*env)->NewString(env, _cs, ").append(value.length()).append(");\n");
         }
@@ -1305,6 +1324,7 @@ public final class NativeMethodTranslator {
             this.emitNullCheck(base, index);
         }
         String accessor = CType.accessor(returnType.getDescriptor());
+        int cSlot = this.meta.classSlot(node.owner);
         StringBuilder call = new StringBuilder(256);
         call.append("{ jclass _c = ").append(cachedClass(node.owner))
                 .append("; if (_c != NULL) { jmethodID _m = ")
@@ -1329,7 +1349,7 @@ public final class NativeMethodTranslator {
         if (refResult) {
             call.append(" _kn_allocs++;");
         }
-        call.append(" } } }");
+        call.append(" } kn_cls_rel(env, ").append(cSlot).append("u, _c); } }");
         this.line(call.toString());
     }
 
@@ -1411,8 +1431,9 @@ public final class NativeMethodTranslator {
         }
         this.out.append("};\n");
         if (this.options.isStringObfuscationEnabled()) {
+            long rtMasked = key ^ this.meta.runtimeXor();
             this.out.append("      stack[").append(target).append("].l = kn_str_dec(env, _s, ")
-                    .append(value.length()).append(", 0x").append(Long.toHexString(key)).append("ULL, 1); _kn_allocs++; }\n");
+                    .append(value.length()).append(", 0x").append(Long.toHexString(rtMasked)).append("ULL, 1); _kn_allocs++; }\n");
         } else {
             this.out.append("      stack[").append(target).append("].l = kn_intern(env, (*env)->NewString(env, _s, ")
                     .append(value.length()).append(")); _kn_allocs++; }\n");
@@ -1442,10 +1463,10 @@ public final class NativeMethodTranslator {
                 return;
             }
             case Type.ARRAY:
-                this.line("stack[" + target + "].l = " + cachedClass(type.getDescriptor()) + ";");
+                this.line("stack[" + target + "].l = " + cachedClass(type.getDescriptor()) + "; _kn_allocs++;");
                 return;
             default:
-                this.line("stack[" + target + "].l = " + cachedClass(type.getInternalName()) + ";");
+                this.line("stack[" + target + "].l = " + cachedClass(type.getInternalName()) + "; _kn_allocs++;");
                 return;
         }
     }

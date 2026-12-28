@@ -7,6 +7,8 @@ import java.util.Map;
 import org.objectweb.asm.ClassReader;
 import org.objectweb.asm.ClassWriter;
 import org.objectweb.asm.Opcodes;
+import org.objectweb.asm.commons.ClassRemapper;
+import org.objectweb.asm.commons.SimpleRemapper;
 import org.objectweb.asm.tree.AbstractInsnNode;
 import org.objectweb.asm.tree.ClassNode;
 import org.objectweb.asm.tree.InsnList;
@@ -40,19 +42,44 @@ public final class LoaderResources {
 
     public static Map<String, byte[]> load(String embeddedLayout, int embeddedFlags, String payloadEntryPath)
             throws IOException {
+        return load(embeddedLayout, embeddedFlags, payloadEntryPath, PREFIX);
+    }
+
+    public static Map<String, byte[]> load(
+            String embeddedLayout, int embeddedFlags, String payloadEntryPath, String targetPrefix
+    ) throws IOException {
+        String normalizedPrefix = (targetPrefix == null || targetPrefix.isBlank())
+                ? PREFIX
+                : (targetPrefix.endsWith("/") ? targetPrefix : targetPrefix + "/");
+        boolean relocate = !PREFIX.equals(normalizedPrefix);
+        Map<String, String> renameMap = new LinkedHashMap<>();
+        if (relocate) {
+            for (String simple : CLASSES) {
+                renameMap.put(PREFIX + simple, normalizedPrefix + simple);
+            }
+        }
+        SimpleRemapper remapper = relocate ? new SimpleRemapper(Opcodes.ASM9, renameMap) : null;
+
         Map<String, byte[]> resources = new LinkedHashMap<>();
         String payloadResource = payloadEntryPath.startsWith("/") ? payloadEntryPath : "/" + payloadEntryPath;
         for (String simple : CLASSES) {
-            String path = PREFIX + simple + ".class";
-            try (InputStream in = LoaderResources.class.getResourceAsStream("/" + path)) {
+            String srcPath = PREFIX + simple + ".class";
+            String dstPath = normalizedPrefix + simple + ".class";
+            try (InputStream in = LoaderResources.class.getResourceAsStream("/" + srcPath)) {
                 if (in == null) {
-                    throw new IOException("Loader class not found on classpath: " + path);
+                    throw new IOException("Loader class not found on classpath: " + srcPath);
                 }
                 byte[] raw = in.readAllBytes();
-                if (LOADER_CLASS.equals(path)) {
+                if (LOADER_CLASS.equals(srcPath)) {
                     raw = patchLoaderBytecode(raw, embeddedLayout, embeddedFlags, payloadResource);
                 }
-                resources.put(path, raw);
+                if (remapper != null) {
+                    ClassWriter cw = new ClassWriter(0);
+                    ClassRemapper cr = new ClassRemapper(cw, remapper);
+                    new ClassReader(raw).accept(cr, 0);
+                    raw = cw.toByteArray();
+                }
+                resources.put(dstPath, raw);
             }
         }
         return resources;

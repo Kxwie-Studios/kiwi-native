@@ -44,7 +44,7 @@ public final class MethodMatcher {
         }
         for (int i = 0; i < value.length(); i++) {
             char c = value.charAt(i);
-            if (c == '*' || c == '+' || c == '?' || c == '|' || c == '^' || c == '\\' || c == '{' || c == '}') {
+            if (c == '.' || c == '*' || c == '+' || c == '?' || c == '|' || c == '^' || c == '\\' || c == '{' || c == '}') {
                 return false;
             }
         }
