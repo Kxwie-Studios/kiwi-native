@@ -259,6 +259,32 @@ public final class NativeMetaPool {
             }
         }
         out.append("};\n");
+        out.append("static const uint8_t kn_mc_weak[KN_MC_LEN] = {");
+        if (this.methodSlots.isEmpty()) {
+            out.append('0');
+        } else {
+            int mi = 0;
+            for (String mkey : this.methodSlots.keySet()) {
+                if (mi++ > 0) out.append(',');
+                int sep = mkey.indexOf('\0');
+                String owner = sep > 2 ? mkey.substring(2, sep) : "";
+                out.append(isBootstrapClass(owner) ? '0' : '1');
+            }
+        }
+        out.append("};\n");
+        out.append("static const uint8_t kn_fc_weak[KN_FC_LEN] = {");
+        if (this.fieldSlots.isEmpty()) {
+            out.append('0');
+        } else {
+            int fi = 0;
+            for (String fkey : this.fieldSlots.keySet()) {
+                if (fi++ > 0) out.append(',');
+                int sep = fkey.indexOf('\0');
+                String owner = sep > 2 ? fkey.substring(2, sep) : "";
+                out.append(isBootstrapClass(owner) ? '0' : '1');
+            }
+        }
+        out.append("};\n");
         out.append("static void *volatile kn_cc[KN_CC_LEN];\n");
         out.append("static void *volatile kn_mc[KN_MC_LEN];\n");
         out.append("static void *volatile kn_fc[KN_FC_LEN];\n");
@@ -294,8 +320,14 @@ public final class NativeMetaPool {
                 .append("    void *cached = kn_ptr_load(&kn_cc[slot]);\n")
                 .append("    if (cached != NULL) {\n")
                 .append("        if (!weak) return (jclass)cached;\n")
-                .append("        jclass loc = (jclass)(*env)->NewLocalRef(env, (jweak)cached);\n")
-                .append("        if (loc != NULL) return loc;\n")
+                .append("        if (!(*env)->IsSameObject(env, (jweak)cached, NULL)) {\n")
+                .append("            jclass loc = (jclass)(*env)->NewLocalRef(env, (jweak)cached);\n")
+                .append("            if (loc != NULL) return loc;\n")
+                .append("        }\n")
+                .append("        if (kn_ptr_cas(&kn_cc[slot], cached, NULL) == cached) {\n")
+                .append("            (*env)->DeleteWeakGlobalRef(env, (jweak)cached);\n")
+                .append("        }\n")
+                .append("        cached = NULL;\n")
                 .append("    }\n")
                 .append("    char sb[256]; size_t n = 0;\n")
                 .append("    char *s = kn_meta_dec(name_id, sb, sizeof(sb), &n);\n")
@@ -304,11 +336,9 @@ public final class NativeMetaPool {
                 .append("    kn_meta_free(s, sb, n);\n")
                 .append("    if (local == NULL) return NULL;\n")
                 .append("    if (weak) {\n")
-                .append("        if (cached == NULL) {\n")
-                .append("            jweak nw = (*env)->NewWeakGlobalRef(env, local);\n")
-                .append("            if (nw != NULL && kn_ptr_cas(&kn_cc[slot], NULL, (void *)nw) != NULL) {\n")
-                .append("                (*env)->DeleteWeakGlobalRef(env, nw);\n")
-                .append("            }\n")
+                .append("        jweak nw = (*env)->NewWeakGlobalRef(env, local);\n")
+                .append("        if (nw != NULL && kn_ptr_cas(&kn_cc[slot], NULL, (void *)nw) != NULL) {\n")
+                .append("            (*env)->DeleteWeakGlobalRef(env, nw);\n")
                 .append("        }\n")
                 .append("        return local;\n")
                 .append("    }\n")
@@ -322,12 +352,23 @@ public final class NativeMetaPool {
                 .append("    }\n")
                 .append("    return global;\n")
                 .append("}\n")
+                .append(lk).append("jobject kn_pop_ret(JNIEnv *env, jobject ref) {\n")
+                .append("    if (ref == NULL) return (*env)->PopLocalFrame(env, NULL);\n")
+                .append("    if ((*env)->GetObjectRefType(env, ref) != JNILocalRefType) {\n")
+                .append("        jobject loc = (*env)->NewLocalRef(env, ref);\n")
+                .append("        return (*env)->PopLocalFrame(env, loc);\n")
+                .append("    }\n")
+                .append("    return (*env)->PopLocalFrame(env, ref);\n")
+                .append("}\n")
                 .append(lk).append("void kn_cls_rel(JNIEnv *env, uint32_t slot, jclass cls) {\n")
                 .append("    if (cls != NULL && kn_cc_weak[slot]) (*env)->DeleteLocalRef(env, cls);\n")
                 .append("}\n")
                 .append(lk).append("jmethodID kn_mid(JNIEnv *env, uint32_t slot, jclass cls, uint32_t name_id, uint32_t desc_id, int is_static) {\n")
-                .append("    void *cached = kn_ptr_load(&kn_mc[slot]);\n")
-                .append("    if (cached != NULL) return (jmethodID)cached;\n")
+                .append("    int weak = kn_mc_weak[slot];\n")
+                .append("    if (!weak) {\n")
+                .append("        void *cached = kn_ptr_load(&kn_mc[slot]);\n")
+                .append("        if (cached != NULL) return (jmethodID)cached;\n")
+                .append("    }\n")
                 .append("    if (cls == NULL) return NULL;\n")
                 .append("    char nsb[192], dsb[256]; size_t nl = 0, dl = 0;\n")
                 .append("    char *ns = kn_meta_dec(name_id, nsb, sizeof(nsb), &nl);\n")
@@ -338,12 +379,15 @@ public final class NativeMetaPool {
                 .append("    }\n")
                 .append("    kn_meta_free(ns, nsb, nl);\n")
                 .append("    kn_meta_free(ds, dsb, dl);\n")
-                .append("    if (m != NULL) kn_ptr_cas(&kn_mc[slot], NULL, (void *)m);\n")
+                .append("    if (m != NULL && !weak) kn_ptr_cas(&kn_mc[slot], NULL, (void *)m);\n")
                 .append("    return m;\n")
                 .append("}\n")
                 .append(lk).append("jfieldID kn_fid(JNIEnv *env, uint32_t slot, jclass cls, uint32_t name_id, uint32_t desc_id, int is_static) {\n")
-                .append("    void *cached = kn_ptr_load(&kn_fc[slot]);\n")
-                .append("    if (cached != NULL) return (jfieldID)cached;\n")
+                .append("    int weak = kn_fc_weak[slot];\n")
+                .append("    if (!weak) {\n")
+                .append("        void *cached = kn_ptr_load(&kn_fc[slot]);\n")
+                .append("        if (cached != NULL) return (jfieldID)cached;\n")
+                .append("    }\n")
                 .append("    if (cls == NULL) return NULL;\n")
                 .append("    char nsb[192], dsb[256]; size_t nl = 0, dl = 0;\n")
                 .append("    char *ns = kn_meta_dec(name_id, nsb, sizeof(nsb), &nl);\n")
@@ -354,7 +398,7 @@ public final class NativeMetaPool {
                 .append("    }\n")
                 .append("    kn_meta_free(ns, nsb, nl);\n")
                 .append("    kn_meta_free(ds, dsb, dl);\n")
-                .append("    if (f != NULL) kn_ptr_cas(&kn_fc[slot], NULL, (void *)f);\n")
+                .append("    if (f != NULL && !weak) kn_ptr_cas(&kn_fc[slot], NULL, (void *)f);\n")
                 .append("    return f;\n")
                 .append("}\n")
                 .append(lk).append("void kn_throw(JNIEnv *env, uint32_t cls_slot, uint32_t cls_name_id, const char *msg) {\n")

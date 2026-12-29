@@ -1,11 +1,14 @@
 package dev.kxwie.studios.kiwinative.pipeline;
 
+import java.nio.file.Path;
+
 public final class Options {
     private boolean stringObf = true;
     private boolean flowObf = true;
     private boolean nativeIntegrity = true;
     private boolean antiDebug = true;
     private boolean fastCompile = false;
+    private Path llvmPlugin = null;
 
     public Options() {
     }
@@ -38,6 +41,10 @@ public final class Options {
         return this.fastCompile;
     }
 
+    public Path llvmPlugin() {
+        return this.llvmPlugin;
+    }
+
     public void setStringObfuscationEnabled(boolean value) {
         this.stringObf = value;
     }
@@ -56,5 +63,9 @@ public final class Options {
 
     public void setFastCompileEnabled(boolean value) {
         this.fastCompile = value;
+    }
+
+    public void setLlvmPlugin(Path pluginPath) {
+        this.llvmPlugin = pluginPath;
     }
 }

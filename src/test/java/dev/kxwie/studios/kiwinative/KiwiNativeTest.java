@@ -41,6 +41,10 @@ import javax.tools.ToolProvider;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.objectweb.asm.ClassReader;
+import org.objectweb.asm.ClassWriter;
+import org.objectweb.asm.ConstantDynamic;
+import org.objectweb.asm.Handle;
+import org.objectweb.asm.MethodVisitor;
 import org.objectweb.asm.Opcodes;
 import org.objectweb.asm.tree.AnnotationNode;
 import org.objectweb.asm.tree.ClassNode;
@@ -302,7 +306,6 @@ class KiwiNativeTest {
         assertEquals(0, KiwiNativeMain.run(new String[]{inputJar.toString(), zeroCfgOut.toString()}));
         assertEquals(baseline.get("concat"), runFixtureSuite(zeroCfgOut).get("concat"));
 
-        // Verify two independently nativized JARs coexist in the same URLClassLoader (relocated loader packages)
         try (URLClassLoader dualLoader = new URLClassLoader(
                 new URL[]{outputJar.toUri().toURL(), cliOut.toUri().toURL()},
                 ClassLoader.getPlatformClassLoader())) {
@@ -312,7 +315,6 @@ class KiwiNativeTest {
             assertEquals(baseline.get("strings"), dual.get("strings"));
         }
 
-        // Verify JDK 17+ RuntimeMXBean antiDebug actually blocks a child JVM with -agentlib:jdwp
         String javaBin = Path.of(System.getProperty("java.home"), "bin",
                 Platform.currentHost().name().startsWith("WINDOWS_") ? "java.exe" : "java").toString();
         Path probeSrc = tempDir.resolve("AntiDebugProbe.java");
@@ -664,8 +666,12 @@ class KiwiNativeTest {
                         return Mode.weight(Mode.ALPHA) + Mode.weight(Mode.BETA) + Mode.weight(Mode.GAMMA) + v1 + v2;
                     }
 
+                    public static Class<?> returnBootstrapClass() {
+                        return String.class;
+                    }
+
                     public static String classLiteralAndExcluded() {
-                        return int.class.getName() + "|" + String[].class.getName() + "|" + ExcludedHelper.tag(7);
+                        return int.class.getName() + "|" + String[].class.getName() + "|" + ExcludedHelper.tag(7) + "|" + returnBootstrapClass().getName();
                     }
 
                     public static String stringConcatIndy(String tag, int a, long b, boolean ok, char ch, double d) {
@@ -817,5 +823,189 @@ class KiwiNativeTest {
             }
         }
         return jarPath;
+    }
+
+    @Test
+    void v15DynamicVersionSplitKeysWeakMetaEvictionAndLlvmPluginFlag(@TempDir Path tmp) throws Exception {
+        String pom = Files.readString(Path.of("pom.xml"));
+        String expectedVer = pom.substring(pom.indexOf("<version>") + 9, pom.indexOf("</version>")).trim();
+        assertEquals(expectedVer, KiwiNativeInfo.VERSION);
+
+        dev.kxwie.studios.kiwinative.translate.NativeMetaPool pool =
+                new dev.kxwie.studios.kiwinative.translate.NativeMetaPool();
+        pool.classSlot("java/lang/String");
+        pool.classSlot("com/example/UserPlugin");
+        pool.methodSlot("java/lang/String", "length", "()I", false);
+        pool.methodSlot("com/example/UserPlugin", "run", "()V", false);
+        String c = pool.emitC(true);
+        assertTrue(c.contains("IsSameObject(env, (jweak)cached, NULL)"), "Dead jweak must be detected and evicted");
+        assertTrue(c.contains("kn_mc_weak[slot]"), "Non-bootstrap jmethodID must not be globally cached");
+        assertTrue(c.contains("kn_pop_ret"), "GlobalRef returns must be wrapped via kn_pop_ret");
+
+        String singleSrc = Rewriter.emitSource(List.of(), pool, "$kn_test", new Options());
+        assertFalse(
+                singleSrc.contains("0x" + Long.toHexString(pool.runtimeXor()) + "ULL"),
+                "runtimeXor must not appear verbatim in JNI_OnLoad"
+        );
+        assertFalse(
+                singleSrc.contains("= " + Integer.toUnsignedString(pool.flowMask()) + "u"),
+                "flowMask must not appear verbatim in JNI_OnLoad"
+        );
+
+        Options opts = new Options();
+        Path fakePlugin = tmp.resolve("libkiwi_llvm.so");
+        opts.setLlvmPlugin(fakePlugin);
+        NativeCompiler clang = new NativeCompiler(NativeCompiler.Kind.CLANG, Path.of("clang"));
+        List<String> cmd = clang.previewCompileCommand(
+                tmp.resolve("a.c"),
+                tmp.resolve("out.so"),
+                Platform.LINUX_X86_64,
+                opts,
+                List.of(tmp)
+        );
+        assertTrue(cmd.stream().anyMatch(a -> a.startsWith("-fpass-plugin=")), "Clang command must include -fpass-plugin: " + cmd);
+
+        Config parsed = Config.parseXml("<kiwi-native><options><llvmPlugin>" + fakePlugin + "</llvmPlugin></options></kiwi-native>");
+        assertEquals(fakePlugin, parsed.options().llvmPlugin());
+    }
+
+    @Test
+    void endToEndConstantDynamicAndCustomIndyInterop(@TempDir Path tempDir) throws Exception {
+        NativeCompiler compiler = NativeCompiler.detect(null);
+        assertNotNull(compiler);
+
+        ClassWriter cw = new ClassWriter(ClassWriter.COMPUTE_FRAMES);
+        String owner = "fixture/GuardStyleBox";
+        cw.visit(Opcodes.V17, Opcodes.ACC_PUBLIC | Opcodes.ACC_SUPER, owner, null, "java/lang/Object", null);
+
+        MethodVisitor init = cw.visitMethod(Opcodes.ACC_PUBLIC, "<init>", "()V", null, null);
+        init.visitCode();
+        init.visitVarInsn(Opcodes.ALOAD, 0);
+        init.visitMethodInsn(Opcodes.INVOKESPECIAL, "java/lang/Object", "<init>", "()V", false);
+        init.visitInsn(Opcodes.RETURN);
+        init.visitMaxs(0, 0);
+        init.visitEnd();
+
+        MethodVisitor bsmCondy = cw.visitMethod(
+                Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC,
+                "decodeStr",
+                "(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/String;Ljava/lang/Class;Ljava/lang/String;I)Ljava/lang/String;",
+                null,
+                null
+        );
+        bsmCondy.visitCode();
+        bsmCondy.visitTypeInsn(Opcodes.NEW, "java/lang/StringBuilder");
+        bsmCondy.visitInsn(Opcodes.DUP);
+        bsmCondy.visitMethodInsn(Opcodes.INVOKESPECIAL, "java/lang/StringBuilder", "<init>", "()V", false);
+        bsmCondy.visitVarInsn(Opcodes.ALOAD, 3);
+        bsmCondy.visitMethodInsn(Opcodes.INVOKEVIRTUAL, "java/lang/StringBuilder", "append", "(Ljava/lang/String;)Ljava/lang/StringBuilder;", false);
+        bsmCondy.visitLdcInsn(":");
+        bsmCondy.visitMethodInsn(Opcodes.INVOKEVIRTUAL, "java/lang/StringBuilder", "append", "(Ljava/lang/String;)Ljava/lang/StringBuilder;", false);
+        bsmCondy.visitVarInsn(Opcodes.ILOAD, 4);
+        bsmCondy.visitMethodInsn(Opcodes.INVOKEVIRTUAL, "java/lang/StringBuilder", "append", "(I)Ljava/lang/StringBuilder;", false);
+        bsmCondy.visitMethodInsn(Opcodes.INVOKEVIRTUAL, "java/lang/StringBuilder", "toString", "()Ljava/lang/String;", false);
+        bsmCondy.visitInsn(Opcodes.ARETURN);
+        bsmCondy.visitMaxs(0, 0);
+        bsmCondy.visitEnd();
+
+        MethodVisitor targetAdd = cw.visitMethod(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC, "mulAdd", "(II)I", null, null);
+        targetAdd.visitCode();
+        targetAdd.visitVarInsn(Opcodes.ILOAD, 0);
+        targetAdd.visitVarInsn(Opcodes.ILOAD, 1);
+        targetAdd.visitInsn(Opcodes.IMUL);
+        targetAdd.visitIntInsn(Opcodes.BIPUSH, 7);
+        targetAdd.visitInsn(Opcodes.IADD);
+        targetAdd.visitInsn(Opcodes.IRETURN);
+        targetAdd.visitMaxs(0, 0);
+        targetAdd.visitEnd();
+
+        MethodVisitor bsmIndy = cw.visitMethod(
+                Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC,
+                "dispatch",
+                "(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/String;Ljava/lang/invoke/MethodType;)Ljava/lang/invoke/CallSite;",
+                null,
+                new String[]{"java/lang/Throwable"}
+        );
+        bsmIndy.visitCode();
+        bsmIndy.visitTypeInsn(Opcodes.NEW, "java/lang/invoke/ConstantCallSite");
+        bsmIndy.visitInsn(Opcodes.DUP);
+        bsmIndy.visitVarInsn(Opcodes.ALOAD, 0);
+        bsmIndy.visitLdcInsn(org.objectweb.asm.Type.getObjectType(owner));
+        bsmIndy.visitLdcInsn("mulAdd");
+        bsmIndy.visitVarInsn(Opcodes.ALOAD, 2);
+        bsmIndy.visitMethodInsn(
+                Opcodes.INVOKEVIRTUAL,
+                "java/lang/invoke/MethodHandles$Lookup",
+                "findStatic",
+                "(Ljava/lang/Class;Ljava/lang/String;Ljava/lang/invoke/MethodType;)Ljava/lang/invoke/MethodHandle;",
+                false
+        );
+        bsmIndy.visitMethodInsn(Opcodes.INVOKESPECIAL, "java/lang/invoke/ConstantCallSite", "<init>", "(Ljava/lang/invoke/MethodHandle;)V", false);
+        bsmIndy.visitInsn(Opcodes.ARETURN);
+        bsmIndy.visitMaxs(0, 0);
+        bsmIndy.visitEnd();
+
+        Handle condyHandle = new Handle(
+                Opcodes.H_INVOKESTATIC,
+                owner,
+                "decodeStr",
+                "(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/String;Ljava/lang/Class;Ljava/lang/String;I)Ljava/lang/String;",
+                false
+        );
+        Handle indyHandle = new Handle(
+                Opcodes.H_INVOKESTATIC,
+                owner,
+                "dispatch",
+                "(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/String;Ljava/lang/invoke/MethodType;)Ljava/lang/invoke/CallSite;",
+                false
+        );
+
+        MethodVisitor run = cw.visitMethod(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC, "compute", "(II)Ljava/lang/String;", null, null);
+        run.visitCode();
+        run.visitTypeInsn(Opcodes.NEW, "java/lang/StringBuilder");
+        run.visitInsn(Opcodes.DUP);
+        run.visitMethodInsn(Opcodes.INVOKESPECIAL, "java/lang/StringBuilder", "<init>", "()V", false);
+        run.visitLdcInsn(new ConstantDynamic("secret", "Ljava/lang/String;", condyHandle, "GUARD_OK", 42));
+        run.visitMethodInsn(Opcodes.INVOKEVIRTUAL, "java/lang/StringBuilder", "append", "(Ljava/lang/String;)Ljava/lang/StringBuilder;", false);
+        run.visitLdcInsn("=");
+        run.visitMethodInsn(Opcodes.INVOKEVIRTUAL, "java/lang/StringBuilder", "append", "(Ljava/lang/String;)Ljava/lang/StringBuilder;", false);
+        run.visitVarInsn(Opcodes.ILOAD, 0);
+        run.visitVarInsn(Opcodes.ILOAD, 1);
+        run.visitInvokeDynamicInsn("op", "(II)I", indyHandle);
+        run.visitMethodInsn(Opcodes.INVOKEVIRTUAL, "java/lang/StringBuilder", "append", "(I)Ljava/lang/StringBuilder;", false);
+        run.visitMethodInsn(Opcodes.INVOKEVIRTUAL, "java/lang/StringBuilder", "toString", "()Ljava/lang/String;", false);
+        run.visitInsn(Opcodes.ARETURN);
+        run.visitMaxs(0, 0);
+        run.visitEnd();
+        cw.visitEnd();
+
+        Path inJar = tempDir.resolve("guard-style.jar");
+        try (JarOutputStream jar = new JarOutputStream(Files.newOutputStream(inJar))) {
+            jar.putNextEntry(new ZipEntry(owner + ".class"));
+            jar.write(cw.toByteArray());
+            jar.closeEntry();
+        }
+        Path outJar = tempDir.resolve("guard-style-native.jar");
+
+        Options opts = new Options();
+        opts.setStringObfuscationEnabled(true);
+        opts.setFlowObfuscationEnabled(true);
+        opts.setFastCompileEnabled(true);
+        Config cfg = new Config(
+                opts,
+                List.of(Platform.currentHost()),
+                null,
+                null,
+                List.of(new MethodMatcher("fixture/GuardStyleBox", "compute", null)),
+                List.of()
+        );
+        Rewriter.RewriteSummary summary = Rewriter.rewrite(inJar, outJar, cfg, compiler);
+        assertEquals(1, summary.nativizedMethods);
+
+        try (URLClassLoader loader = new URLClassLoader(new URL[]{outJar.toUri().toURL()}, ClassLoader.getPlatformClassLoader())) {
+            Class<?> cls = Class.forName("fixture.GuardStyleBox", true, loader);
+            Method m = cls.getMethod("compute", int.class, int.class);
+            assertEquals("GUARD_OK:42=43", m.invoke(null, 6, 6));
+        }
     }
 }

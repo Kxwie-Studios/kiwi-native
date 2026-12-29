@@ -325,6 +325,7 @@ public final class Rewriter {
                 + "extern char *kn_meta_dec(uint32_t id, char *sbuf, size_t scap, size_t *out_len);\n"
                 + "extern void kn_meta_free(char *p, char *sbuf, size_t len);\n"
                 + "extern jclass kn_cls(JNIEnv *env, uint32_t slot, uint32_t name_id);\n"
+                + "extern jobject kn_pop_ret(JNIEnv *env, jobject ref);\n"
                 + "extern void kn_cls_rel(JNIEnv *env, uint32_t slot, jclass cls);\n"
                 + "extern jmethodID kn_mid(JNIEnv *env, uint32_t slot, jclass cls, uint32_t name_id, uint32_t desc_id, int is_static);\n"
                 + "extern jfieldID kn_fid(JNIEnv *env, uint32_t slot, jclass cls, uint32_t name_id, uint32_t desc_id, int is_static);\n"
@@ -562,10 +563,10 @@ public final class Rewriter {
                 .append("JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM *vm, void *reserved) {\n")
                 .append("    (void)vm; (void)reserved;\n")
                 .append("    volatile int dbg = kn_native_debugger_present();\n")
-                .append("    uint64_t rt = 0x").append(Long.toHexString(meta.runtimeXor()))
-                .append("ULL ^ ((uint64_t)(uint32_t)dbg * 0x9E3779B97F4A7C15ULL);\n")
+                .append(emitSplitKeySetup(meta))
+                .append("    uint64_t rt = _rt_acc ^ ((uint64_t)(uint32_t)dbg * 0x9E3779B97F4A7C15ULL);\n")
                 .append("    kn_u64_store(&kn_rt_key, rt);\n")
-                .append("    kn_flow_mask = ").append(Integer.toUnsignedString(meta.flowMask())).append("u ^ (uint32_t)dbg;\n")
+                .append("    kn_flow_mask = _fm_acc ^ (uint32_t)dbg;\n")
                 .append("    return dbg ? JNI_ERR : JNI_VERSION_1_8;\n")
                 .append("}\n\n")
                 .append("JNIEXPORT void JNICALL JNI_OnUnload(JavaVM *vm, void *reserved) {\n")
@@ -598,6 +599,28 @@ public final class Rewriter {
                 .append("    return ok;\n")
                 .append("}\n\n");
         return out.toString();
+    }
+
+    private static String emitSplitKeySetup(NativeMetaPool meta) {
+        long rtTarget = meta.runtimeXor();
+        long s1 = meta.nextKey();
+        long s2 = meta.nextKey();
+        long mixed = NativeMetaPool.splitMix64(s1 ^ s2);
+        long s3 = (rtTarget ^ mixed) - s1;
+
+        int fmTarget = meta.flowMask();
+        int f1 = meta.nextInt();
+        int f2 = meta.nextInt();
+        int f3 = (fmTarget ^ (f1 + f2)) - f1;
+
+        return "    volatile uint64_t _r1 = 0x" + Long.toHexString(s1) + "ULL;\n"
+                + "    volatile uint64_t _r2 = 0x" + Long.toHexString(s2) + "ULL;\n"
+                + "    volatile uint64_t _r3 = 0x" + Long.toHexString(s3) + "ULL;\n"
+                + "    uint64_t _rt_acc = (_r3 + _r1) ^ kn_sm64(_r1 ^ _r2);\n"
+                + "    volatile uint32_t _f1 = " + Integer.toUnsignedString(f1) + "u;\n"
+                + "    volatile uint32_t _f2 = " + Integer.toUnsignedString(f2) + "u;\n"
+                + "    volatile uint32_t _f3 = " + Integer.toUnsignedString(f3) + "u;\n"
+                + "    uint32_t _fm_acc = (_f3 + _f1) ^ (_f1 + _f2);\n";
     }
 
     private static void emitBatchedLoader(

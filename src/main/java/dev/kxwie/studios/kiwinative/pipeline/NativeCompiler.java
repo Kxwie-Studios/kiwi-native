@@ -225,6 +225,7 @@ public final class NativeCompiler {
         } else {
             cmd.add(options.isFastCompileEnabled() ? "-O1" : "-O2");
         }
+        appendLlvmPluginFlags(cmd, options);
         if (!win) {
             cmd.add("-fPIC");
         }
@@ -285,6 +286,9 @@ public final class NativeCompiler {
         cmd.add("-target");
         cmd.add(target.zigTriple());
         cmd.add(options.isFastCompileEnabled() ? "-Oz" : "-O2");
+        if (!includes.isEmpty()) {
+            appendLlvmPluginFlags(cmd, options);
+        }
         if (!win) {
             cmd.add("-fPIC");
         }
@@ -319,6 +323,9 @@ public final class NativeCompiler {
         cmd.add("-shared");
         cmd.add("-fvisibility=hidden");
         cmd.add(options.isFastCompileEnabled() ? "-O1" : "-O2");
+        if (!includes.isEmpty()) {
+            appendLlvmPluginFlags(cmd, options);
+        }
         if (!win) {
             cmd.add("-fPIC");
         }
@@ -340,6 +347,26 @@ public final class NativeCompiler {
         cmd.add("-o");
         cmd.add(outputLib.toString());
         return cmd;
+    }
+
+    private void appendLlvmPluginFlags(List<String> cmd, Options options) {
+        if (options == null || options.llvmPlugin() == null) {
+            return;
+        }
+        if (this.kind != Kind.CLANG && this.kind != Kind.ZIG) {
+            throw new IllegalStateException(
+                    "--llvm-plugin requires clang or zig cc (detected " + this.kind + ")");
+        }
+        cmd.add("-fpass-plugin=" + options.llvmPlugin().toAbsolutePath().normalize());
+    }
+
+    public List<String> previewCompileCommand(
+            Path cFile, Path outputLib, Platform target, Options options, List<Path> includes
+    ) {
+        if (this.kind == Kind.ZIG) {
+            return buildZigCommand(List.of(cFile), outputLib, target, options, includes);
+        }
+        return buildGccClangCommand(List.of(cFile), outputLib, target, options, includes);
     }
 
     private List<String> buildMsvcCommand(

@@ -84,6 +84,10 @@ public final class Config {
                 options.setNativeIntegrityEnabled(readBool(optEl, "nativeIntegrity", true));
                 options.setAntiDebugEnabled(readBool(optEl, "antiDebug", true));
                 options.setFastCompileEnabled(readBool(optEl, "fastCompile", false));
+                String pluginText = readText(optEl, "llvmPlugin");
+                if (pluginText != null && !pluginText.isBlank()) {
+                    options.setLlvmPlugin(Path.of(pluginText.trim()));
+                }
             }
 
             List<Platform> targets = new ArrayList<>();

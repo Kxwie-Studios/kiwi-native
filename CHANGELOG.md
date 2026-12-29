@@ -1,5 +1,25 @@
 # Changelog
 
+## v1.5.0
+
+### Added
+- **Clang/Zig `--llvm-plugin=<path>` chaining**: Added `--llvm-plugin=<path>` on the CLI and `<llvmPlugin>` in `config.xml` to forward `-fpass-plugin=<path>` to Clang/Zig backends, letting `kiwi-native` pipe generated C translation units directly through `kiwi-llvm` IR passes.
+- **Dynamic build version (`KiwiNativeInfo`)**: Resolves `VERSION` from JAR `Implementation-Version` and Maven-filtered `kiwinative-version.properties` instead of a hardcoded string.
+- **Release & cross-platform CI workflows**: Added `macos-15` native test coverage and a Zig cross-compile verification job to `ci.yml`, plus `.github/workflows/release.yml` to publish `kiwi-native-<ver>.jar` and `.sha256` on tag pushes.
+- **ConstantDynamic + custom `invokedynamic` E2E test**: Added an ASM-generated `GuardStyleBox` interop test verifying `ConstantDynamic` string loading and custom `invokedynamic` dispatch under `-Xcheck:jni`.
+
+### Fixed
+- **Dead `jweak` eviction & non-bootstrap ID caching (`NativeMetaPool`)**: Checks `IsSameObject(env, cached, NULL)` on weak class slots, clears collected `jweak` entries via CAS + `DeleteWeakGlobalRef`, and stops caching `jmethodID`/`jfieldID` globally for non-bootstrap classes that can be unloaded with custom `ClassLoader`s.
+- **JNI `PopLocalFrame` GlobalRef safety (`kn_pop_ret`)**: Wraps non-local `jobject` returns (such as cached `jclass` GlobalRefs) with `NewLocalRef` before `PopLocalFrame`, preventing undefined behavior under `-Xcheck:jni`.
+- **POSIX temp extraction TOCTOU (`KiwiNativeLoader`)**: Switched native library extraction from `/tmp/kn-rt-*` predictability to `Files.createTempDirectory` + `Files.createTempFile` with owner-only `rwx------` POSIX permissions.
+- **Split runtime keys in `JNI_OnLoad`**: Splits `runtimeXor` and `flowMask` across three volatile arithmetic/XOR shares so static disassembly of `JNI_OnLoad` never exposes either key as a single literal immediate.
+
+## v1.4.0
+
+### Added
+- **Per-build relocated loader packages**: Relocates the embedded `KiwiNativeLoader` package per build so two independently nativized JARs can coexist in the same `URLClassLoader` without loader-class collisions.
+- **Weak global class caching**: Uses `NewWeakGlobalRef` for non-bootstrap classes in `NativeMetaPool` so custom `ClassLoader`s can unload cleanly, with acquire/release CAS atomics across x64 and Windows ARM64.
+
 ## v1.3.0
 
 ### Added

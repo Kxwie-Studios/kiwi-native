@@ -6,6 +6,9 @@ import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.lang.reflect.Method;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.attribute.PosixFilePermissions;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.List;
@@ -307,24 +310,36 @@ public final class KiwiNativeLoader extends InputStream {
     }
 
     private static File createExtractFile(String ext, boolean useFallback) throws IOException {
-        File baseDir;
-        if (!useFallback) {
-            String userTag = Integer.toUnsignedString(System.getProperty("user.name", "u").hashCode(), 16);
-            baseDir = new File(System.getProperty("java.io.tmpdir", "."), "kn-rt-" + userTag);
-        } else {
-            baseDir = new File(System.getProperty("user.home", "."), ".cache/kiwi-native");
+        Path parent = useFallback
+                ? new File(System.getProperty("user.home", "."), ".cache/kiwi-native").toPath()
+                : new File(System.getProperty("java.io.tmpdir", ".")).toPath();
+        Files.createDirectories(parent);
+        Path dir;
+        try {
+            dir = Files.createTempDirectory(
+                    parent,
+                    "kn-rt-",
+                    PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rwx------"))
+            );
+        } catch (UnsupportedOperationException e) {
+            dir = Files.createTempDirectory(parent, "kn-rt-");
+            restrictPosixPermissions(dir.toFile());
         }
-        if (baseDir.exists() && !baseDir.isDirectory()) {
-            throw new IOException("Extraction path is not a directory: " + baseDir);
+        File dirFile = dir.toFile();
+        dirFile.deleteOnExit();
+        Path libPath;
+        try {
+            libPath = Files.createTempFile(
+                    dir,
+                    "kn-",
+                    ext,
+                    PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rwx------"))
+            );
+        } catch (UnsupportedOperationException e) {
+            libPath = Files.createTempFile(dir, "kn-", ext);
+            restrictPosixPermissions(libPath.toFile());
         }
-        if (!baseDir.exists() && !baseDir.mkdirs() && !baseDir.isDirectory()) {
-            throw new IOException("Failed to create extraction directory: " + baseDir);
-        }
-        restrictPosixPermissions(baseDir);
-        sweepStaleTemps(baseDir);
-        File file = File.createTempFile("kn-", ext, baseDir);
-        restrictPosixPermissions(file);
-        return file;
+        return libPath.toFile();
     }
 
     private static void extractAndVerify(

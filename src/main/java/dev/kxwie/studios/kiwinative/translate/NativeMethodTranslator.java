@@ -945,7 +945,7 @@ public final class NativeMethodTranslator {
             }
             case Opcodes.ARETURN:
                 this.line("return (" + CType.declare(this.result.getDescriptor())
-                        + ") (*env)->PopLocalFrame(env, stack[" + (before - 1) + "].l);");
+                        + ") kn_pop_ret(env, stack[" + (before - 1) + "].l);");
                 return;
             case Opcodes.RETURN:
                 this.line("{ (*env)->PopLocalFrame(env, NULL); return; }");

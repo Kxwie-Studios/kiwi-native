@@ -18,7 +18,7 @@ import java.util.List;
 public final class KiwiNativeMain {
     private static final String USAGE =
             "Usage:\n"
-            + "  java -jar kiwi-native-" + KiwiNativeInfo.VERSION + ".jar <input.jar> <output.jar> [config.xml] [--compiler=<path>] [-debug]\n"
+            + "  java -jar kiwi-native-" + KiwiNativeInfo.VERSION + ".jar <input.jar> <output.jar> [config.xml] [--compiler=<path>] [--llvm-plugin=<path>] [-debug]\n"
             + "  java -jar kiwi-native-" + KiwiNativeInfo.VERSION + ".jar --init [config.xml]";
 
     private KiwiNativeMain() {
@@ -39,6 +39,7 @@ public final class KiwiNativeMain {
 
         List<String> positional = new ArrayList<>();
         Path explicitCompiler = null;
+        Path llvmPlugin = null;
         boolean debug = false;
         boolean initConfig = false;
 
@@ -58,6 +59,8 @@ public final class KiwiNativeMain {
                 debug = true;
             } else if (arg.startsWith("--compiler=")) {
                 explicitCompiler = Paths.get(arg.substring("--compiler=".length()));
+            } else if (arg.startsWith("--llvm-plugin=")) {
+                llvmPlugin = Paths.get(arg.substring("--llvm-plugin=".length()));
             } else if (arg.startsWith("-")) {
                 Log.error("Unknown option: " + arg);
                 System.err.println(USAGE);
@@ -118,6 +121,9 @@ public final class KiwiNativeMain {
                             List.of(new MethodMatcher(".*", ".*", ".*")),
                             List.of()
                     );
+            if (llvmPlugin != null) {
+                config.options().setLlvmPlugin(llvmPlugin);
+            }
             backupExisting(output);
             Rewriter.RewriteSummary summary = Rewriter.rewrite(input, output, config, compiler);
             Log.info("Completed: " + summary.nativizedMethods + " method(s) in "
