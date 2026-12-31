@@ -5,10 +5,17 @@ import java.nio.file.Path;
 public final class Options {
     private boolean stringObf = true;
     private boolean flowObf = true;
+    private boolean constObf = true;
+    private boolean mbaObf = true;
+    private boolean hoistArrays = true;
+    private boolean vmObf = false;
     private boolean nativeIntegrity = true;
     private boolean antiDebug = true;
     private boolean fastCompile = false;
     private Path llvmPlugin = null;
+    private String llvmPreset = null;
+    private String llvmPasses = null;
+    private String llvmSeed = null;
 
     public Options() {
     }
@@ -29,6 +36,22 @@ public final class Options {
         return this.flowObf;
     }
 
+    public boolean isConstObfuscationEnabled() {
+        return this.constObf;
+    }
+
+    public boolean isMbaObfuscationEnabled() {
+        return this.mbaObf;
+    }
+
+    public boolean isHoistArraysEnabled() {
+        return this.hoistArrays;
+    }
+
+    public boolean isVmObfuscationEnabled() {
+        return this.vmObf;
+    }
+
     public boolean isNativeIntegrityEnabled() {
         return this.nativeIntegrity;
     }
@@ -45,12 +68,40 @@ public final class Options {
         return this.llvmPlugin;
     }
 
+    public String llvmPreset() {
+        return this.llvmPreset;
+    }
+
+    public String llvmPasses() {
+        return this.llvmPasses;
+    }
+
+    public String llvmSeed() {
+        return this.llvmSeed;
+    }
+
     public void setStringObfuscationEnabled(boolean value) {
         this.stringObf = value;
     }
 
     public void setFlowObfuscationEnabled(boolean value) {
         this.flowObf = value;
+    }
+
+    public void setConstObfuscationEnabled(boolean value) {
+        this.constObf = value;
+    }
+
+    public void setMbaObfuscationEnabled(boolean value) {
+        this.mbaObf = value;
+    }
+
+    public void setHoistArraysEnabled(boolean value) {
+        this.hoistArrays = value;
+    }
+
+    public void setVmObfuscationEnabled(boolean value) {
+        this.vmObf = value;
     }
 
     public void setNativeIntegrityEnabled(boolean value) {
@@ -67,5 +118,21 @@ public final class Options {
 
     public void setLlvmPlugin(Path pluginPath) {
         this.llvmPlugin = pluginPath;
+    }
+
+    public void setLlvmPreset(String preset) {
+        this.llvmPreset = blankToNull(preset);
+    }
+
+    public void setLlvmPasses(String passes) {
+        this.llvmPasses = blankToNull(passes);
+    }
+
+    public void setLlvmSeed(String seed) {
+        this.llvmSeed = blankToNull(seed);
+    }
+
+    private static String blankToNull(String value) {
+        return value == null || value.isBlank() ? null : value.trim();
     }
 }

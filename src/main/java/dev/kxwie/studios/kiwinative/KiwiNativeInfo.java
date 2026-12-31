@@ -5,7 +5,7 @@ import java.util.Properties;
 
 public final class KiwiNativeInfo {
     public static final String NAME = "Kiwi Native";
-    private static final String FALLBACK_VERSION = "1.5.0";
+    private static final String FALLBACK_VERSION = "2.0.0";
     public static final String VERSION = resolveVersion();
 
     private KiwiNativeInfo() {

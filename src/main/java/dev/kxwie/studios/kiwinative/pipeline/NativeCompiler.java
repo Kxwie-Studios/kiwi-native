@@ -10,6 +10,7 @@ import java.nio.file.Paths;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -72,6 +73,10 @@ public final class NativeCompiler {
     }
 
     public static NativeCompiler detect(Path explicitCompiler) {
+        return detect(explicitCompiler, false);
+    }
+
+    public static NativeCompiler detect(Path explicitCompiler, boolean preferLlvm) {
         if (explicitCompiler != null && Files.isRegularFile(explicitCompiler)) {
             return fromPath(explicitCompiler.toAbsolutePath().normalize());
         }
@@ -85,6 +90,17 @@ public final class NativeCompiler {
         }
 
         boolean windows = isWindows();
+        if (preferLlvm) {
+            Path clang = findOnPath(windows ? "clang.exe" : "clang");
+            if (clang != null) {
+                return new NativeCompiler(Kind.CLANG, clang);
+            }
+            Path zig = findOnPath(windows ? "zig.exe" : "zig");
+            if (zig != null) {
+                return new NativeCompiler(Kind.ZIG, zig);
+            }
+        }
+
         Path zig = findOnPath(windows ? "zig.exe" : "zig");
         if (zig != null) {
             return new NativeCompiler(Kind.ZIG, zig);
@@ -134,6 +150,7 @@ public final class NativeCompiler {
 
     public byte[] compileUnits(List<Path> cFiles, Path workDir, Platform target, Options options)
             throws IOException, InterruptedException {
+        validateLlvmCompatibility(options);
         Platform host = Platform.currentHost();
         if (!supportsCrossCompile() && target != host) {
             throw new IllegalStateException(
@@ -149,13 +166,13 @@ public final class NativeCompiler {
 
         if (this.kind == Kind.MSVC_VCVARS || this.kind == Kind.MSVC_CL) {
             List<String> command = buildMsvcCommand(cFiles, outputLib, workDir, options, includes);
-            runCommand(command, workDir, target);
+            runCommand(command, workDir, target, options);
         } else if (cFiles.size() <= 1) {
             Path cFile = cFiles.get(0);
             List<String> command = (this.kind == Kind.ZIG)
                     ? buildZigCommand(List.of(cFile), outputLib, target, options, includes)
                     : buildGccClangCommand(List.of(cFile), outputLib, target, options, includes);
-            runCommand(command, workDir, target);
+            runCommand(command, workDir, target, options);
         } else {
             Path objDir = workDir.resolve("obj_" + target.name().toLowerCase(Locale.ROOT));
             Files.createDirectories(objDir);
@@ -163,13 +180,21 @@ public final class NativeCompiler {
             List<String> linkCmd = (this.kind == Kind.ZIG)
                     ? buildZigCommand(objFiles, outputLib, target, options, List.of())
                     : buildGccClangCommand(objFiles, outputLib, target, options, List.of());
-            runCommand(linkCmd, workDir, target);
+            runCommand(linkCmd, workDir, target, options);
         }
 
         if (!Files.isRegularFile(outputLib)) {
             throw new IOException(this.kind + " produced no output library for " + target);
         }
         return Files.readAllBytes(outputLib);
+    }
+
+    private void validateLlvmCompatibility(Options options) {
+        if (options != null && options.llvmPlugin() != null && this.kind != Kind.CLANG && this.kind != Kind.ZIG) {
+            throw new IllegalStateException(
+                    "--llvm-plugin requires clang or zig cc (selected compiler is " + this.kind
+                            + "; pass --compiler=<path-to-clang-or-zig> or remove --llvm-plugin)");
+        }
     }
 
     private List<Path> compileObjectsParallel(
@@ -186,7 +211,7 @@ public final class NativeCompiler {
                 objs.add(obj);
                 List<String> cmd = buildCompileObjCommand(src, obj, target, options, includes);
                 futures.add(pool.submit(() -> {
-                    runCommand(cmd, workDir, target);
+                    runCommand(cmd, workDir, target, options);
                     return null;
                 }));
             }
@@ -239,12 +264,24 @@ public final class NativeCompiler {
         return cmd;
     }
 
-    private void runCommand(List<String> command, Path workDir, Platform target)
+    private void runCommand(List<String> command, Path workDir, Platform target, Options options)
             throws IOException, InterruptedException {
-        Process process = new ProcessBuilder(command)
+        ProcessBuilder pb = new ProcessBuilder(command)
                 .directory(workDir.toFile())
-                .redirectErrorStream(true)
-                .start();
+                .redirectErrorStream(true);
+        if (options != null && options.llvmPlugin() != null) {
+            Map<String, String> env = pb.environment();
+            if (options.llvmPreset() != null) {
+                env.put("KIWI_LLVM_PRESET", options.llvmPreset());
+            }
+            if (options.llvmPasses() != null) {
+                env.put("KIWI_LLVM_PASSES", options.llvmPasses());
+            }
+            if (options.llvmSeed() != null) {
+                env.put("KIWI_LLVM_SEED", options.llvmSeed());
+            }
+        }
+        Process process = pb.start();
         String output = new String(process.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
         int exit = process.waitFor();
         if (exit != 0) {
@@ -353,16 +390,26 @@ public final class NativeCompiler {
         if (options == null || options.llvmPlugin() == null) {
             return;
         }
-        if (this.kind != Kind.CLANG && this.kind != Kind.ZIG) {
-            throw new IllegalStateException(
-                    "--llvm-plugin requires clang or zig cc (detected " + this.kind + ")");
-        }
+        validateLlvmCompatibility(options);
         cmd.add("-fpass-plugin=" + options.llvmPlugin().toAbsolutePath().normalize());
+        if (options.llvmPreset() != null) {
+            cmd.add("-mllvm");
+            cmd.add("-kiwi-preset=" + options.llvmPreset());
+        }
+        if (options.llvmPasses() != null) {
+            cmd.add("-mllvm");
+            cmd.add("-kiwi-passes=" + options.llvmPasses());
+        }
+        if (options.llvmSeed() != null) {
+            cmd.add("-mllvm");
+            cmd.add("-kiwi-seed=" + options.llvmSeed());
+        }
     }
 
     public List<String> previewCompileCommand(
             Path cFile, Path outputLib, Platform target, Options options, List<Path> includes
     ) {
+        validateLlvmCompatibility(options);
         if (this.kind == Kind.ZIG) {
             return buildZigCommand(List.of(cFile), outputLib, target, options, includes);
         }
@@ -372,6 +419,7 @@ public final class NativeCompiler {
     private List<String> buildMsvcCommand(
             List<Path> cFiles, Path outputLib, Path workDir, Options options, List<Path> includes
     ) throws IOException {
+        validateLlvmCompatibility(options);
         Path script = workDir.resolve("build_msvc.cmd");
         StringBuilder cl = new StringBuilder();
         String clExe = this.kind == Kind.MSVC_CL

@@ -2,6 +2,10 @@
     <options>
         <stringObf>true</stringObf>
         <flowObf>true</flowObf>
+        <constObf>true</constObf>
+        <mbaObf>true</mbaObf>
+        <hoistArrays>true</hoistArrays>
+        <vmObf>false</vmObf>
         <nativeIntegrity>true</nativeIntegrity>
         <antiDebug>true</antiDebug>
         <fastCompile>false</fastCompile>

@@ -1,8 +1,13 @@
 package dev.kxwie.studios.kiwinative.translate;
 
 import dev.kxwie.studios.kiwinative.pipeline.Config;
+import dev.kxwie.studios.kiwinative.pipeline.Options;
 import java.util.ArrayList;
+import java.util.Collections;
+import java.util.IdentityHashMap;
 import java.util.List;
+import java.util.Map;
+import java.util.Set;
 import org.objectweb.asm.ClassReader;
 import org.objectweb.asm.ClassWriter;
 import org.objectweb.asm.ConstantDynamic;
@@ -27,13 +32,15 @@ public final class ClassNativizer {
         public final String descriptor;
         public final String functionName;
         public final boolean isStatic;
+        public final boolean vmEncoded;
         public final String cSource;
 
-        Registration(String name, String descriptor, String functionName, boolean isStatic, String cSource) {
+        Registration(String name, String descriptor, String functionName, boolean isStatic, boolean vmEncoded, String cSource) {
             this.name = name;
             this.descriptor = descriptor;
             this.functionName = functionName;
             this.isStatic = isStatic;
+            this.vmEncoded = vmEncoded;
             this.cSource = cSource;
         }
     }
@@ -41,11 +48,15 @@ public final class ClassNativizer {
     public static final class Result {
         public final byte[] bytes;
         public final String internalName;
+        public final long bindToken;
+        public final int hoistedArrays;
         public final List<Registration> registrations;
 
-        Result(byte[] bytes, String internalName, List<Registration> registrations) {
+        Result(byte[] bytes, String internalName, long bindToken, int hoistedArrays, List<Registration> registrations) {
             this.bytes = bytes;
             this.internalName = internalName;
+            this.bindToken = bindToken;
+            this.hoistedArrays = hoistedArrays;
             this.registrations = registrations;
         }
 
@@ -58,19 +69,14 @@ public final class ClassNativizer {
     }
 
     public static Result nativize(
-            String entryName, byte[] bytes, int classIndex, Config config, NativeMetaPool meta, String loaderMethodName
-    ) {
-        return nativize(entryName, bytes, classIndex, config, meta, loaderMethodName, LOADER);
-    }
-
-    public static Result nativize(
             String entryName,
             byte[] bytes,
             int classIndex,
             Config config,
             NativeMetaPool meta,
-            String loaderMethodName,
-            String loaderInternalName
+            String loaderInternalName,
+            NativeVmTranslator.VmContext vmCtx,
+            Set<String> externallyReferencedFields
     ) {
         String effectiveLoader = (loaderInternalName == null || loaderInternalName.isBlank()) ? LOADER : loaderInternalName;
         if (entryName.startsWith(LOADER_PREFIX)
@@ -78,27 +84,24 @@ public final class ClassNativizer {
                 || entryName.startsWith("META-INF/versions/")
                 || entryName.endsWith("module-info.class")
                 || entryName.endsWith("package-info.class")) {
-            return new Result(bytes, null, List.of());
+            return new Result(bytes, null, 0L, 0, List.of());
         }
 
         ClassNode node = new ClassNode();
         try {
             new ClassReader(bytes).accept(node, 0);
         } catch (RuntimeException malformed) {
-            return new Result(bytes, null, List.of());
+            return new Result(bytes, null, 0L, 0, List.of());
         }
 
         int skipFlags = Opcodes.ACC_INTERFACE | Opcodes.ACC_ANNOTATION | Opcodes.ACC_MODULE;
         if ((node.access & skipFlags) != 0 || node.name == null || node.name.startsWith(LOADER_PREFIX)) {
-            return new Result(bytes, node.name, List.of());
+            return new Result(bytes, node.name, 0L, 0, List.of());
         }
 
+        Options opts = config != null ? config.options() : new Options();
         List<MethodNode> originalMethods = new ArrayList<>(node.methods);
-        List<MethodNode> generatedBridges = new ArrayList<>();
-        List<Registration> registrations = new ArrayList<>();
-        int[] bridgeSeq = new int[]{0};
-        int sequence = 0;
-
+        List<MethodNode> eligibleMethods = new ArrayList<>();
         for (MethodNode method : originalMethods) {
             if (!NativeMethodTranslator.canTranslate(method)) {
                 continue;
@@ -106,61 +109,100 @@ public final class ClassNativizer {
             if (config != null && !config.isIncluded(node, method)) {
                 continue;
             }
+            eligibleMethods.add(method);
+        }
+        if (eligibleMethods.isEmpty()) {
+            return new Result(bytes, node.name, 0L, 0, List.of());
+        }
+
+        Map<MethodNode, StaticArrayHoister.MethodHoistMap> hoistMaps = Map.of();
+        int hoistedCount = 0;
+        if (opts.isHoistArraysEnabled()) {
+            Set<MethodNode> natSet = Collections.newSetFromMap(new IdentityHashMap<>());
+            natSet.addAll(eligibleMethods);
+            StaticArrayHoister.ClassHoistResult hoist = StaticArrayHoister.analyzeAndHoist(
+                    node, natSet, externallyReferencedFields, meta);
+            hoistMaps = hoist.byMethod;
+            hoistedCount = hoist.hoistedFieldCount;
+        }
+
+        List<MethodNode> generatedBridges = new ArrayList<>();
+        List<Registration> registrations = new ArrayList<>();
+        int[] bridgeSeq = new int[]{0};
+        int sequence = 0;
+
+        for (MethodNode method : eligibleMethods) {
             String functionName = "kn_" + classIndex + "_" + sequence;
-            List<MethodNode> methodBridges = new ArrayList<>();
-            NativeMethodTranslator.BridgeEmitter emitter = new NativeMethodTranslator.BridgeEmitter() {
-                @Override
-                public String bridgeInvokeDynamic(InvokeDynamicInsnNode indy) {
-                    String bName = "$kn_id_" + (bridgeSeq[0]++);
-                    MethodNode bridge = new MethodNode(
-                            Opcodes.ACC_PRIVATE | Opcodes.ACC_STATIC | Opcodes.ACC_SYNTHETIC,
-                            bName,
-                            indy.desc,
-                            null,
-                            null
-                    );
-                    int slot = 0;
-                    for (Type arg : Type.getArgumentTypes(indy.desc)) {
-                        bridge.instructions.add(new VarInsnNode(arg.getOpcode(Opcodes.ILOAD), slot));
-                        slot += arg.getSize();
+            StaticArrayHoister.MethodHoistMap hm = hoistMaps.get(method);
+
+            String cSource = null;
+            boolean vmEncoded = false;
+            boolean wantVm = vmCtx != null && config != null && config.isVmSelected(node, method);
+            if (wantVm) {
+                try {
+                    cSource = NativeVmTranslator.translate(functionName, node.name, method, opts, meta, vmCtx, hm);
+                    if (cSource != null) {
+                        vmEncoded = true;
                     }
-                    bridge.instructions.add(new InvokeDynamicInsnNode(indy.name, indy.desc, indy.bsm, indy.bsmArgs));
-                    Type ret = Type.getReturnType(indy.desc);
-                    bridge.instructions.add(new InsnNode(
-                            ret.getSort() == Type.VOID ? Opcodes.RETURN : ret.getOpcode(Opcodes.IRETURN)));
-                    methodBridges.add(bridge);
-                    return bName;
+                } catch (RuntimeException ignored) {
+                    cSource = null;
                 }
-
-                @Override
-                public String bridgeConstantDynamic(ConstantDynamic condy) {
-                    String bName = "$kn_cd_" + (bridgeSeq[0]++);
-                    Type ret = Type.getType(condy.getDescriptor());
-                    MethodNode bridge = new MethodNode(
-                            Opcodes.ACC_PRIVATE | Opcodes.ACC_STATIC | Opcodes.ACC_SYNTHETIC,
-                            bName,
-                            "()" + condy.getDescriptor(),
-                            null,
-                            null
-                    );
-                    bridge.instructions.add(new LdcInsnNode(condy));
-                    bridge.instructions.add(new InsnNode(ret.getOpcode(Opcodes.IRETURN)));
-                    methodBridges.add(bridge);
-                    return bName;
-                }
-            };
-
-            String cSource;
-            try {
-                cSource = NativeMethodTranslator.translate(
-                        functionName, node.name, method, config != null ? config.options() : null, meta, emitter);
-            } catch (RuntimeException unsupported) {
-                continue;
             }
+
+            List<MethodNode> methodBridges = new ArrayList<>();
+            if (cSource == null) {
+                NativeMethodTranslator.BridgeEmitter emitter = new NativeMethodTranslator.BridgeEmitter() {
+                    @Override
+                    public String bridgeInvokeDynamic(InvokeDynamicInsnNode indy) {
+                        String bName = "$kn_id_" + (bridgeSeq[0]++);
+                        MethodNode bridge = new MethodNode(
+                                Opcodes.ACC_PRIVATE | Opcodes.ACC_STATIC | Opcodes.ACC_SYNTHETIC,
+                                bName,
+                                indy.desc,
+                                null,
+                                null
+                        );
+                        int slot = 0;
+                        for (Type arg : Type.getArgumentTypes(indy.desc)) {
+                            bridge.instructions.add(new VarInsnNode(arg.getOpcode(Opcodes.ILOAD), slot));
+                            slot += arg.getSize();
+                        }
+                        bridge.instructions.add(new InvokeDynamicInsnNode(indy.name, indy.desc, indy.bsm, indy.bsmArgs));
+                        Type ret = Type.getReturnType(indy.desc);
+                        bridge.instructions.add(new InsnNode(
+                                ret.getSort() == Type.VOID ? Opcodes.RETURN : ret.getOpcode(Opcodes.IRETURN)));
+                        methodBridges.add(bridge);
+                        return bName;
+                    }
+
+                    @Override
+                    public String bridgeConstantDynamic(ConstantDynamic condy) {
+                        String bName = "$kn_cd_" + (bridgeSeq[0]++);
+                        Type ret = Type.getType(condy.getDescriptor());
+                        MethodNode bridge = new MethodNode(
+                                Opcodes.ACC_PRIVATE | Opcodes.ACC_STATIC | Opcodes.ACC_SYNTHETIC,
+                                bName,
+                                "()" + condy.getDescriptor(),
+                                null,
+                                null
+                        );
+                        bridge.instructions.add(new LdcInsnNode(condy));
+                        bridge.instructions.add(new InsnNode(ret.getOpcode(Opcodes.IRETURN)));
+                        methodBridges.add(bridge);
+                        return bName;
+                    }
+                };
+                try {
+                    cSource = NativeMethodTranslator.translate(functionName, node.name, method, opts, meta, emitter, hm);
+                } catch (RuntimeException unsupported) {
+                    continue;
+                }
+            }
+
             generatedBridges.addAll(methodBridges);
             sequence++;
             boolean isStatic = (method.access & Opcodes.ACC_STATIC) != 0;
-            registrations.add(new Registration(method.name, method.desc, functionName, isStatic, cSource));
+            registrations.add(new Registration(method.name, method.desc, functionName, isStatic, vmEncoded, cSource));
 
             method.access |= Opcodes.ACC_NATIVE;
             method.access &= ~(Opcodes.ACC_ABSTRACT | Opcodes.ACC_STRICT);
@@ -176,27 +218,10 @@ public final class ClassNativizer {
         }
 
         if (registrations.isEmpty()) {
-            return new Result(bytes, node.name, registrations);
+            return new Result(bytes, node.name, 0L, 0, registrations);
         }
 
         node.methods.addAll(generatedBridges);
-
-        boolean hasLoader = false;
-        for (MethodNode method : node.methods) {
-            if (loaderMethodName.equals(method.name) && "()V".equals(method.desc)) {
-                hasLoader = true;
-                break;
-            }
-        }
-        if (!hasLoader) {
-            node.methods.add(new MethodNode(
-                    Opcodes.ACC_PRIVATE | Opcodes.ACC_STATIC | Opcodes.ACC_NATIVE,
-                    loaderMethodName,
-                    "()V",
-                    null,
-                    null
-            ));
-        }
 
         MethodNode clinit = null;
         for (MethodNode method : node.methods) {
@@ -211,13 +236,21 @@ public final class ClassNativizer {
             node.methods.add(clinit);
         }
 
+        long bindToken = meta.nextKey() | 1L;
         InsnList prefix = new InsnList();
-        prefix.add(new MethodInsnNode(Opcodes.INVOKESTATIC, effectiveLoader, "init", "()V", false));
-        prefix.add(new MethodInsnNode(Opcodes.INVOKESTATIC, node.name, loaderMethodName, "()V", false));
+        prefix.add(new LdcInsnNode(Type.getObjectType(node.name)));
+        prefix.add(new LdcInsnNode(bindToken));
+        prefix.add(new MethodInsnNode(
+                Opcodes.INVOKESTATIC,
+                effectiveLoader,
+                "bind",
+                "(Ljava/lang/Class;J)V",
+                false
+        ));
         clinit.instructions.insert(prefix);
 
         ClassWriter writer = new ClassWriter(ClassWriter.COMPUTE_MAXS);
         node.accept(writer);
-        return new Result(writer.toByteArray(), node.name, registrations);
+        return new Result(writer.toByteArray(), node.name, bindToken, hoistedCount, registrations);
     }
 }

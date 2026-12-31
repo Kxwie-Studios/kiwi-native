@@ -18,7 +18,7 @@ import java.util.List;
 public final class KiwiNativeMain {
     private static final String USAGE =
             "Usage:\n"
-            + "  java -jar kiwi-native-" + KiwiNativeInfo.VERSION + ".jar <input.jar> <output.jar> [config.xml] [--compiler=<path>] [--llvm-plugin=<path>] [-debug]\n"
+            + "  java -jar kiwi-native-" + KiwiNativeInfo.VERSION + ".jar <input.jar> <output.jar> [config.xml] [--compiler=<path>] [--llvm-plugin=<path>] [--llvm-preset=<name>] [--llvm-passes=<list>] [--llvm-seed=<val>] [--vm-obf] [-debug]\n"
             + "  java -jar kiwi-native-" + KiwiNativeInfo.VERSION + ".jar --init [config.xml]";
 
     private KiwiNativeMain() {
@@ -40,6 +40,10 @@ public final class KiwiNativeMain {
         List<String> positional = new ArrayList<>();
         Path explicitCompiler = null;
         Path llvmPlugin = null;
+        String llvmPreset = null;
+        String llvmPasses = null;
+        String llvmSeed = null;
+        boolean forceVmObf = false;
         boolean debug = false;
         boolean initConfig = false;
 
@@ -57,10 +61,18 @@ public final class KiwiNativeMain {
                 initConfig = true;
             } else if ("-debug".equals(arg) || "--debug".equals(arg)) {
                 debug = true;
+            } else if ("--vm-obf".equals(arg)) {
+                forceVmObf = true;
             } else if (arg.startsWith("--compiler=")) {
                 explicitCompiler = Paths.get(arg.substring("--compiler=".length()));
             } else if (arg.startsWith("--llvm-plugin=")) {
                 llvmPlugin = Paths.get(arg.substring("--llvm-plugin=".length()));
+            } else if (arg.startsWith("--llvm-preset=")) {
+                llvmPreset = arg.substring("--llvm-preset=".length());
+            } else if (arg.startsWith("--llvm-passes=")) {
+                llvmPasses = arg.substring("--llvm-passes=".length());
+            } else if (arg.startsWith("--llvm-seed=")) {
+                llvmSeed = arg.substring("--llvm-seed=".length());
             } else if (arg.startsWith("-")) {
                 Log.error("Unknown option: " + arg);
                 System.err.println(USAGE);
@@ -103,14 +115,7 @@ public final class KiwiNativeMain {
             return 1;
         }
 
-        NativeCompiler compiler = NativeCompiler.detect(explicitCompiler);
-        if (compiler == null) {
-            Log.error("No usable C compiler found (install zig, Visual Studio Build Tools, clang, or gcc, or pass --compiler=<path>).");
-            return 1;
-        }
-
         try {
-            Log.info("Compiler: " + compiler);
             Config config = configPath != null
                     ? Config.load(configPath)
                     : new Config(
@@ -124,6 +129,26 @@ public final class KiwiNativeMain {
             if (llvmPlugin != null) {
                 config.options().setLlvmPlugin(llvmPlugin);
             }
+            if (llvmPreset != null) {
+                config.options().setLlvmPreset(llvmPreset);
+            }
+            if (llvmPasses != null) {
+                config.options().setLlvmPasses(llvmPasses);
+            }
+            if (llvmSeed != null) {
+                config.options().setLlvmSeed(llvmSeed);
+            }
+            if (forceVmObf) {
+                config.options().setVmObfuscationEnabled(true);
+            }
+
+            NativeCompiler compiler = NativeCompiler.detect(explicitCompiler, config.options().llvmPlugin() != null);
+            if (compiler == null) {
+                Log.error("No usable C compiler found (install zig, Visual Studio Build Tools, clang, or gcc, or pass --compiler=<path>).");
+                return 1;
+            }
+
+            Log.info("Compiler: " + compiler);
             backupExisting(output);
             Rewriter.RewriteSummary summary = Rewriter.rewrite(input, output, config, compiler);
             Log.info("Completed: " + summary.nativizedMethods + " method(s) in "
@@ -143,6 +168,10 @@ public final class KiwiNativeMain {
                 + "    <options>\n"
                 + "        <stringObf>true</stringObf>\n"
                 + "        <flowObf>true</flowObf>\n"
+                + "        <constObf>true</constObf>\n"
+                + "        <mbaObf>true</mbaObf>\n"
+                + "        <hoistArrays>true</hoistArrays>\n"
+                + "        <vmObf>false</vmObf>\n"
                 + "        <nativeIntegrity>true</nativeIntegrity>\n"
                 + "        <antiDebug>true</antiDebug>\n"
                 + "        <fastCompile>false</fastCompile>\n"

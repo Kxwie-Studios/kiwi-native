@@ -1,11 +1,13 @@
 package dev.kxwie.studios.kiwinative.loader;
 
+import java.io.ByteArrayOutputStream;
 import java.io.DataInputStream;
 import java.io.File;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.lang.reflect.Method;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.attribute.PosixFilePermissions;
@@ -15,16 +17,45 @@ import java.util.List;
 import java.util.Locale;
 
 public final class KiwiNativeLoader extends InputStream {
-    private static String embeddedLayout() {
-        return "__KN_LAYOUT__";
-    }
-
     private static int embeddedFlags() {
         return 3;
     }
 
     private static String payloadResource() {
         return "__KN_PAYLOAD__";
+    }
+
+    private static long payloadKey0() {
+        return 0L;
+    }
+
+    private static long payloadKey1() {
+        return 0L;
+    }
+
+    private static long payloadNonce() {
+        return 0L;
+    }
+
+    private static long layoutKey0() {
+        return 0L;
+    }
+
+    private static long layoutKey1() {
+        return 0L;
+    }
+
+    private static long bootToken() {
+        return 0L;
+    }
+
+    private static native void __knBoot(Class<?> target, long token, byte[] selfImage);
+
+    public static void bind(Class<?> target, long token) {
+        __knBoot(target, token, null);
+    }
+
+    public static void init() {
     }
 
     private DataInputStream in;
@@ -228,7 +259,43 @@ public final class KiwiNativeLoader extends InputStream {
         }
     }
 
-    public static void init() {
+    private static String decodeLayout() {
+        String encoded = KnLayout.embeddedLayoutData();
+        if (encoded == null || encoded.isEmpty() || "__KN_LAYOUT__".equals(encoded)) {
+            return null;
+        }
+        long key = layoutKey0() ^ layoutKey1();
+        byte[] raw = new byte[encoded.length()];
+        for (int i = 0; i < encoded.length(); i++) {
+            int c = encoded.charAt(i) - 0x0100;
+            int mask = (int) (SplitMixStream.mix64(key + (long) i * 0x9E3779B97F4A7C15L) & 0xFFL);
+            raw[i] = (byte) ((c ^ mask) & 0xFF);
+        }
+        return new String(raw, StandardCharsets.UTF_8);
+    }
+
+    private static byte[] readSelfBytes() {
+        InputStream in = KiwiNativeLoader.class.getResourceAsStream("KiwiNativeLoader.class");
+        if (in == null) {
+            ClassLoader cl = KiwiNativeLoader.class.getClassLoader();
+            if (cl != null) {
+                in = cl.getResourceAsStream(KiwiNativeLoader.class.getName().replace('.', '/') + ".class");
+            }
+        }
+        if (in == null) {
+            return new byte[0];
+        }
+        try (InputStream stream = in) {
+            ByteArrayOutputStream out = new ByteArrayOutputStream(8192);
+            byte[] buf = new byte[4096];
+            int n;
+            while ((n = stream.read(buf)) != -1) {
+                out.write(buf, 0, n);
+            }
+            return out.toByteArray();
+        } catch (IOException e) {
+            return new byte[0];
+        }
     }
 
     private static String platformKey(String os, String arch) {
@@ -286,17 +353,6 @@ public final class KiwiNativeLoader extends InputStream {
         return new String(out);
     }
 
-    private static void sweepStaleTemps(File dir) {
-        File[] files = dir.listFiles();
-        if (files == null) return;
-        long cutoff = System.currentTimeMillis() - 600_000L;
-        for (File f : files) {
-            if (f.isFile() && f.getName().startsWith("kn-") && f.lastModified() < cutoff) {
-                f.delete();
-            }
-        }
-    }
-
     private static void restrictPosixPermissions(File file) {
         try {
             file.setReadable(false, false);
@@ -309,10 +365,7 @@ public final class KiwiNativeLoader extends InputStream {
         }
     }
 
-    private static File createExtractFile(String ext, boolean useFallback) throws IOException {
-        Path parent = useFallback
-                ? new File(System.getProperty("user.home", "."), ".cache/kiwi-native").toPath()
-                : new File(System.getProperty("java.io.tmpdir", ".")).toPath();
+    private static File createExtractFile(String ext, Path parent) throws IOException {
         Files.createDirectories(parent);
         Path dir;
         try {
@@ -353,7 +406,8 @@ public final class KiwiNativeLoader extends InputStream {
         }
 
         byte[] buffer = new byte[8192];
-        try (KiwiNativeLoader decoder = new KiwiNativeLoader(resourceStream);
+        InputStream decrypted = new SplitMixStream(resourceStream, payloadKey0(), payloadKey1(), payloadNonce());
+        try (KiwiNativeLoader decoder = new KiwiNativeLoader(decrypted);
              FileOutputStream out = new FileOutputStream(file)) {
             long pos = 0L;
             while (pos < start) {
@@ -408,8 +462,8 @@ public final class KiwiNativeLoader extends InputStream {
             throw new UnsatisfiedLinkError("Unsupported platform: " + os + " / " + arch);
         }
 
-        String layout = embeddedLayout();
-        if (layout == null || layout.isEmpty() || "__KN_LAYOUT__".equals(layout)) {
+        String layout = decodeLayout();
+        if (layout == null || layout.isEmpty()) {
             throw new UnsatisfiedLinkError("Missing embedded native layout descriptor");
         }
 
@@ -435,19 +489,35 @@ public final class KiwiNativeLoader extends InputStream {
         String payloadPath = payloadResource();
         String ext = extensionFor(platform);
         boolean isWindows = platform.startsWith("WINDOWS_");
+        boolean isLinux = platform.startsWith("LINUX_");
+
+        Path[] parents;
+        if (isLinux && Files.isDirectory(Path.of("/dev/shm")) && Files.isWritable(Path.of("/dev/shm"))) {
+            parents = new Path[]{
+                Path.of("/dev/shm"),
+                new File(System.getProperty("java.io.tmpdir", ".")).toPath(),
+                new File(System.getProperty("user.home", "."), ".cache/kiwi-native").toPath()
+            };
+        } else {
+            parents = new Path[]{
+                new File(System.getProperty("java.io.tmpdir", ".")).toPath(),
+                new File(System.getProperty("user.home", "."), ".cache/kiwi-native").toPath()
+            };
+        }
+
         UnsatisfiedLinkError firstFailure = null;
-        for (int attempt = 0; attempt < 2; attempt++) {
+        for (int attempt = 0; attempt < parents.length; attempt++) {
             InputStream resourceStream = KiwiNativeLoader.class.getResourceAsStream(payloadPath);
             if (resourceStream == null) {
                 throw new UnsatisfiedLinkError("Missing native payload archive");
             }
             File file;
             try {
-                file = createExtractFile(ext, attempt == 1);
+                file = createExtractFile(ext, parents[attempt]);
                 file.deleteOnExit();
             } catch (IOException e) {
                 try { resourceStream.close(); } catch (IOException ignored) {}
-                if (attempt == 1) {
+                if (attempt == parents.length - 1) {
                     throw new UnsatisfiedLinkError("Failed to create temp native library: " + e.getMessage());
                 }
                 continue;
@@ -471,5 +541,6 @@ public final class KiwiNativeLoader extends InputStream {
         if (firstFailure != null) {
             throw firstFailure;
         }
+        __knBoot(null, bootToken(), readSelfBytes());
     }
 }

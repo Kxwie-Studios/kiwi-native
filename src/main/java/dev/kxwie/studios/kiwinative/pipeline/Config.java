@@ -35,6 +35,7 @@ public final class Config {
     private final String excludeAnnotation;
     private final List<MethodMatcher> include;
     private final List<MethodMatcher> exclude;
+    private final List<MethodMatcher> vmInclude;
 
     public Config(
             Options options,
@@ -44,6 +45,18 @@ public final class Config {
             List<MethodMatcher> include,
             List<MethodMatcher> exclude
     ) {
+        this(options, targets, includeAnnotation, excludeAnnotation, include, exclude, List.of());
+    }
+
+    public Config(
+            Options options,
+            List<Platform> targets,
+            String includeAnnotation,
+            String excludeAnnotation,
+            List<MethodMatcher> include,
+            List<MethodMatcher> exclude,
+            List<MethodMatcher> vmInclude
+    ) {
         this.options = options != null ? options : new Options();
         this.targets = targets != null && !targets.isEmpty()
                 ? Collections.unmodifiableList(new ArrayList<>(targets))
@@ -52,6 +65,7 @@ public final class Config {
         this.excludeAnnotation = blankToNull(excludeAnnotation);
         this.include = include != null ? Collections.unmodifiableList(new ArrayList<>(include)) : List.of();
         this.exclude = exclude != null ? Collections.unmodifiableList(new ArrayList<>(exclude)) : List.of();
+        this.vmInclude = vmInclude != null ? Collections.unmodifiableList(new ArrayList<>(vmInclude)) : List.of();
     }
 
     public static Config load(Path path) throws IOException {
@@ -81,13 +95,21 @@ public final class Config {
             if (optEl != null) {
                 options.setStringObfuscationEnabled(readBool(optEl, "stringObf", true));
                 options.setFlowObfuscationEnabled(readBool(optEl, "flowObf", true));
+                options.setConstObfuscationEnabled(readBool(optEl, "constObf", true));
+                options.setMbaObfuscationEnabled(readBool(optEl, "mbaObf", true));
+                options.setHoistArraysEnabled(readBool(optEl, "hoistArrays", true));
+                boolean fast = readBool(optEl, "fastCompile", false);
+                options.setFastCompileEnabled(fast);
+                options.setVmObfuscationEnabled(readBool(optEl, "vmObf", false));
                 options.setNativeIntegrityEnabled(readBool(optEl, "nativeIntegrity", true));
                 options.setAntiDebugEnabled(readBool(optEl, "antiDebug", true));
-                options.setFastCompileEnabled(readBool(optEl, "fastCompile", false));
                 String pluginText = readText(optEl, "llvmPlugin");
                 if (pluginText != null && !pluginText.isBlank()) {
                     options.setLlvmPlugin(Path.of(pluginText.trim()));
                 }
+                options.setLlvmPreset(readText(optEl, "llvmPreset"));
+                options.setLlvmPasses(readText(optEl, "llvmPasses"));
+                options.setLlvmSeed(readText(optEl, "llvmSeed"));
             }
 
             List<Platform> targets = new ArrayList<>();
@@ -108,8 +130,9 @@ public final class Config {
             String excludeAnn = readText(root, "excludeAnnotation");
             List<MethodMatcher> includeMatchers = readMatchers(firstChild(root, "include"));
             List<MethodMatcher> excludeMatchers = readMatchers(firstChild(root, "exclude"));
+            List<MethodMatcher> vmIncludeMatchers = readMatchers(firstChild(root, "vmInclude"));
 
-            return new Config(options, targets, includeAnn, excludeAnn, includeMatchers, excludeMatchers);
+            return new Config(options, targets, includeAnn, excludeAnn, includeMatchers, excludeMatchers, vmIncludeMatchers);
         } catch (IllegalArgumentException e) {
             throw e;
         } catch (Exception e) {
@@ -131,6 +154,31 @@ public final class Config {
 
     public List<MethodMatcher> exclude() {
         return this.exclude;
+    }
+
+    public List<MethodMatcher> vmInclude() {
+        return this.vmInclude;
+    }
+
+    public boolean isVmSelected(ClassNode classNode, MethodNode methodNode) {
+        if (hasVmAnnotation(classNode.visibleAnnotations)
+                || hasVmAnnotation(classNode.invisibleAnnotations)
+                || hasVmAnnotation(methodNode.visibleAnnotations)
+                || hasVmAnnotation(methodNode.invisibleAnnotations)) {
+            return true;
+        }
+        if (!this.options.isVmObfuscationEnabled()) {
+            return false;
+        }
+        if (this.vmInclude.isEmpty()) {
+            return true;
+        }
+        for (MethodMatcher matcher : this.vmInclude) {
+            if (matcher.matches(classNode.name, methodNode.name, methodNode.desc)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     public boolean isIncluded(ClassNode classNode, MethodNode methodNode) {
@@ -173,6 +221,21 @@ public final class Config {
             }
         }
         return true;
+    }
+
+    private static boolean hasVmAnnotation(List<AnnotationNode> annotations) {
+        if (annotations == null) {
+            return false;
+        }
+        for (AnnotationNode annotation : annotations) {
+            if (annotation == null || annotation.desc == null) {
+                continue;
+            }
+            if (annotation.desc.endsWith("/KiwiNativeVm;") || "LKiwiNativeVm;".equals(annotation.desc)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private static boolean hasAnyFrameworkAnnotation(ClassNode node) {

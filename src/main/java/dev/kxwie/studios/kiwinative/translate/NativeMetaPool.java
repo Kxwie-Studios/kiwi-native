@@ -3,9 +3,11 @@ package dev.kxwie.studios.kiwinative.translate;
 import java.io.ByteArrayOutputStream;
 import java.security.SecureRandom;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Random;
 
 public final class NativeMetaPool {
     private static final class Entry {
@@ -20,9 +22,104 @@ public final class NativeMetaPool {
         }
     }
 
+    private static final class HoistEntry {
+        final int offset;
+        final int encLen;
+        final int lenSlot;
+        final int elemSize;
+        final long nonce;
+
+        HoistEntry(int offset, int encLen, int lenSlot, int elemSize, long nonce) {
+            this.offset = offset;
+            this.encLen = encLen;
+            this.lenSlot = lenSlot;
+            this.elemSize = elemSize;
+            this.nonce = nonce;
+        }
+    }
+
+    private static final class MbaTerm {
+        final int kind;
+        final String expr32;
+        final String expr64;
+        final int[] truth;
+        int coeff;
+
+        MbaTerm(int kind, String expr32, String expr64, int[] truth, int coeff) {
+            this.kind = kind;
+            this.expr32 = expr32;
+            this.expr64 = expr64;
+            this.truth = truth;
+            this.coeff = coeff;
+        }
+    }
+
     private final long masterKey;
     private final long runtimeXor;
+    private final long shareSalt;
     private final int flowMask;
+    private final long mixGamma;
+    private final long mixM1;
+    private final long mixM2;
+    private final int mixS1;
+    private final int mixS2;
+    private final int mixS3;
+    private final long idxMul;
+    private final long poisonMul;
+    private final long rdataInit;
+    private final long loaderInit;
+    private final int stepMul1;
+    private final int stepMul2;
+    private final int stepRot;
+    private final int stepShift;
+    private final long regMaskMul;
+    private final long regMaskAdd;
+    private final long vmFbMul;
+    private final int vmFbRot;
+    private final int vmRkRot;
+
+    private final long[] expectedShares = new long[64];
+    private final int poly32S0;
+    private final int poly32S1;
+    private final int poly32S2;
+    private final int poly64S0;
+    private final int poly64S1;
+    private final int poly64S2;
+    private final int bijS0;
+    private final int bijS1;
+    private final int bijA0Enc;
+    private final int bijA1;
+    private final int bijA2;
+    private final int bijA3;
+    private final int bijB0Enc;
+    private final int bijB1;
+    private final int bijB2;
+    private final int bijB3;
+    private final int signMaskSlot;
+    private final int signMaskEnc;
+    private final int wbShareSlot;
+    private final byte[] wbXor = new byte[256];
+    private final byte[] wbAnd = new byte[256];
+    private final byte[] wbOr = new byte[256];
+    private final byte[] wbAdd = new byte[512];
+
+    private final String mba1Add32;
+    private final String mba1Sub32;
+    private final String mba1Xor32;
+    private final String mba1And32;
+    private final String mba1Or32;
+    private final String mba2Add32;
+    private final String mba2Sub32;
+    private final String mba2Xor32;
+    private final String mba2And32;
+    private final String mba2Or32;
+    private final String mba1Add64;
+    private final String mba1Sub64;
+    private final String mba1Xor64;
+    private final String mba2Add64;
+    private final String mba2Sub64;
+    private final String mba2Xor64;
+
     private final SecureRandom rng;
     private final ByteArrayOutputStream encryptedBytes = new ByteArrayOutputStream(4096);
     private final Map<String, Integer> stringIds = new LinkedHashMap<>();
@@ -30,24 +127,528 @@ public final class NativeMetaPool {
     private final Map<String, Integer> classSlots = new LinkedHashMap<>();
     private final Map<String, Integer> methodSlots = new LinkedHashMap<>();
     private final Map<String, Integer> fieldSlots = new LinkedHashMap<>();
+    private final ByteArrayOutputStream hoistBytes = new ByteArrayOutputStream(1024);
+    private final List<HoistEntry> hoistEntries = new ArrayList<>();
+
+    private int aioobeSlot = -1;
+    private int aioobeNameId = -1;
+    private int adProcStatusId = -1;
+    private int adTracerPidId = -1;
+    private int adProcMapsId = -1;
+    private int adJdwpDllId = -1;
+    private int adInstrDllId = -1;
+    private int adFridaAgentId = -1;
+    private int adFridaGadgetId = -1;
+    private int adLibJdwpId = -1;
+    private int adLibInstrId = -1;
+    private int adFridaId = -1;
+    private int uleSlot = -1;
+    private int uleNameId = -1;
+    private int regFailMsgId = -1;
+    private boolean internalReserved;
 
     public NativeMetaPool() {
         this.rng = new SecureRandom();
         this.masterKey = this.rng.nextLong() | 1L;
         this.runtimeXor = this.rng.nextLong() | 1L;
+        this.shareSalt = this.rng.nextLong() | 1L;
         int fm;
         do {
             fm = this.rng.nextInt();
         } while (fm == 0);
         this.flowMask = fm;
+
+        this.mixGamma = randomOdd64(this.rng);
+        this.mixM1 = randomOdd64(this.rng);
+        this.mixM2 = randomOdd64(this.rng);
+        this.mixS1 = 25 + this.rng.nextInt(9);
+        this.mixS2 = 23 + this.rng.nextInt(9);
+        this.mixS3 = 27 + this.rng.nextInt(9);
+        this.idxMul = randomOdd64(this.rng);
+        this.poisonMul = randomOdd64(this.rng);
+        this.rdataInit = randomOdd64(this.rng);
+        this.loaderInit = randomOdd64(this.rng);
+        this.stepMul1 = randomOdd32(this.rng);
+        this.stepMul2 = randomOdd32(this.rng);
+        this.stepRot = 5 + this.rng.nextInt(21);
+        this.stepShift = 13 + this.rng.nextInt(7);
+        this.regMaskMul = randomOdd64(this.rng);
+        this.regMaskAdd = randomOdd64(this.rng);
+        this.vmFbMul = randomOdd64(this.rng);
+        this.vmFbRot = 3 + this.rng.nextInt(25);
+        this.vmRkRot = 5 + this.rng.nextInt(21);
+
+        for (int i = 0; i < 64; i++) {
+            this.expectedShares[i] = mix64(this.runtimeXor ^ this.shareSalt ^ ((long) i * this.idxMul));
+        }
+
+        int[] p32 = pickDistinctSlots(3);
+        this.poly32S0 = p32[0];
+        this.poly32S1 = p32[1];
+        this.poly32S2 = p32[2];
+        int[] p64 = pickDistinctSlots(3);
+        this.poly64S0 = p64[0];
+        this.poly64S1 = p64[1];
+        this.poly64S2 = p64[2];
+        int[] bij = pickDistinctSlots(2);
+        this.bijS0 = bij[0];
+        this.bijS1 = bij[1];
+
+        int a0 = this.rng.nextInt();
+        this.bijA1 = randomOdd32(this.rng);
+        this.bijA2 = (this.rng.nextInt() & ~1) | 2;
+        this.bijA3 = (this.rng.nextInt() & ~3) | 4;
+        int d = randomOdd32(this.rng);
+        int d2 = d * d;
+        int d3 = d2 * d;
+        int b0 = a0 + this.bijA1 * d + this.bijA2 * d2 + this.bijA3 * d3;
+        this.bijB1 = this.bijA1 + 2 * this.bijA2 * d + 3 * this.bijA3 * d2;
+        this.bijB2 = this.bijA2 + 3 * this.bijA3 * d;
+        this.bijB3 = this.bijA3;
+        this.bijA0Enc = a0 - (int) this.expectedShares[this.bijS0];
+        this.bijB0Enc = b0 + (int) this.expectedShares[this.bijS1];
+
+        this.signMaskSlot = this.rng.nextInt(64);
+        this.signMaskEnc = ((int) this.expectedShares[this.signMaskSlot]) ^ 0x80000000;
+
+        this.wbShareSlot = this.rng.nextInt(64);
+        int wbs = (int) this.expectedShares[this.wbShareSlot];
+        int ia = wbs & 0xF;
+        int ib = (wbs >>> 4) & 0xF;
+        int omXor = (wbs >>> 8) & 0xF;
+        int omAnd = (wbs >>> 12) & 0xF;
+        int omOr = (wbs >>> 16) & 0xF;
+        int omAdd = (wbs >>> 20) & 0xF;
+        int em = (wbs >>> 24) & 0xFF;
+        for (int a = 0; a < 16; a++) {
+            for (int b = 0; b < 16; b++) {
+                int idx = ((a ^ ia) << 4) | (b ^ ib);
+                this.wbXor[idx] = (byte) ((((a ^ b) ^ omXor) ^ em) & 0xFF);
+                this.wbAnd[idx] = (byte) ((((a & b) ^ omAnd) ^ em) & 0xFF);
+                this.wbOr[idx] = (byte) ((((a | b) ^ omOr) ^ em) & 0xFF);
+            }
+        }
+        for (int c = 0; c < 2; c++) {
+            for (int a = 0; a < 16; a++) {
+                for (int b = 0; b < 16; b++) {
+                    int sum = a + b + c;
+                    int nib = sum & 0xF;
+                    int cout = (sum >>> 4) & 1;
+                    int idx = ((c ^ (ia & 1)) << 8) | ((a ^ ia) << 4) | (b ^ ib);
+                    this.wbAdd[idx] = (byte) ((((cout << 4) | (nib ^ omAdd)) ^ em) & 0xFF);
+                }
+            }
+        }
+
+        Random mbaRng = new Random(this.rng.nextLong());
+        this.mba1Add32 = synthesize3VarMbaBody("add", false, mbaRng, 17);
+        this.mba1Sub32 = synthesize3VarMbaBody("sub", false, mbaRng, 19);
+        this.mba1Xor32 = synthesize3VarMbaBody("xor", false, mbaRng, 29);
+        this.mba1And32 = synthesize3VarMbaBody("and", false, mbaRng, 31);
+        this.mba1Or32 = synthesize3VarMbaBody("or", false, mbaRng, 37);
+        this.mba2Add32 = synthesize3VarMbaBody("add", false, mbaRng, 43);
+        this.mba2Sub32 = synthesize3VarMbaBody("sub", false, mbaRng, 47);
+        this.mba2Xor32 = synthesize3VarMbaBody("xor", false, mbaRng, 53);
+        this.mba2And32 = synthesize3VarMbaBody("and", false, mbaRng, 59);
+        this.mba2Or32 = synthesize3VarMbaBody("or", false, mbaRng, 61);
+        this.mba1Add64 = synthesize3VarMbaBody("add", true, mbaRng, 11);
+        this.mba1Sub64 = synthesize3VarMbaBody("sub", true, mbaRng, 13);
+        this.mba1Xor64 = synthesize3VarMbaBody("xor", true, mbaRng, 23);
+        this.mba2Add64 = synthesize3VarMbaBody("add", true, mbaRng, 41);
+        this.mba2Sub64 = synthesize3VarMbaBody("sub", true, mbaRng, 51);
+        this.mba2Xor64 = synthesize3VarMbaBody("xor", true, mbaRng, 57);
+    }
+
+    private static long randomOdd64(Random r) {
+        long v;
+        do {
+            v = r.nextLong() | 1L;
+        } while (v == 1L || v == -1L
+                || v == 0x9E3779B97F4A7C15L
+                || v == 0xBF58476D1CE4E5B9L
+                || v == 0x94D049BB133111EBL
+                || v == 0xD1B54A32D192ED03L
+                || v == 0xCBF29CE484222325L
+                || v == 0x84222325CBF29CE4L);
+        return v;
+    }
+
+    private static int randomOdd32(Random r) {
+        int v;
+        do {
+            v = r.nextInt() | 1;
+        } while (v == 1 || v == -1
+                || v == 0x9E3779B1
+                || v == 0x85EBCA6B
+                || v == 0x5BD1E995);
+        return v;
+    }
+
+    private static int[] truthOf(int kind) {
+        int[] t = new int[8];
+        for (int b = 0; b < 8; b++) {
+            int x = (b >>> 2) & 1;
+            int y = (b >>> 1) & 1;
+            int z = b & 1;
+            int v = switch (kind) {
+                case 0 -> 1;
+                case 1 -> x;
+                case 2 -> y;
+                case 3 -> z;
+                case 4 -> x & y;
+                case 5 -> x & z;
+                case 6 -> y & z;
+                case 7 -> x & y & z;
+                case 8 -> x | y;
+                case 9 -> x ^ y;
+                case 10 -> x & (1 - y);
+                case 11 -> (1 - x) & y;
+                case 12 -> x | z;
+                case 13 -> y | z;
+                case 14 -> x ^ z;
+                case 15 -> y ^ z;
+                case 16 -> (x ^ y) & z;
+                case 17 -> (1 - (x | y)) & z;
+                case 18 -> (x | y) ^ z;
+                case 19 -> (1 - x) & (1 - y) & z;
+                case 20 -> (x & (1 - z)) | (y & z);
+                case 21 -> (1 - (x & y)) & (x | z);
+                default -> 0;
+            };
+            t[b] = v & 1;
+        }
+        return t;
+    }
+
+    private static String exprForKind(int kind, boolean is64) {
+        String ones = is64 ? "(~(uint64_t)0)" : "(~(uint32_t)0)";
+        return switch (kind) {
+            case 0 -> ones;
+            case 1 -> "bx";
+            case 2 -> "by";
+            case 3 -> "bz";
+            case 4 -> "(bx & by)";
+            case 5 -> "(bx & bz)";
+            case 6 -> "(by & bz)";
+            case 7 -> "(bx & by & bz)";
+            case 8 -> "(bx | by)";
+            case 9 -> "(bx ^ by)";
+            case 10 -> "(bx & ~by)";
+            case 11 -> "(~bx & by)";
+            case 12 -> "(bx | bz)";
+            case 13 -> "(by | bz)";
+            case 14 -> "(bx ^ bz)";
+            case 15 -> "(by ^ bz)";
+            case 16 -> "((bx ^ by) & bz)";
+            case 17 -> "(~(bx | by) & bz)";
+            case 18 -> "((bx | by) ^ bz)";
+            case 19 -> "(~bx & ~by & bz)";
+            case 20 -> "((bx & ~bz) | (by & bz))";
+            case 21 -> "(~(bx & by) & (bx | bz))";
+            default -> "0";
+        };
+    }
+
+    private static long evalKind64(int kind, long bx, long by, long bz) {
+        return switch (kind) {
+            case 0 -> ~0L;
+            case 1 -> bx;
+            case 2 -> by;
+            case 3 -> bz;
+            case 4 -> bx & by;
+            case 5 -> bx & bz;
+            case 6 -> by & bz;
+            case 7 -> bx & by & bz;
+            case 8 -> bx | by;
+            case 9 -> bx ^ by;
+            case 10 -> bx & ~by;
+            case 11 -> ~bx & by;
+            case 12 -> bx | bz;
+            case 13 -> by | bz;
+            case 14 -> bx ^ bz;
+            case 15 -> by ^ bz;
+            case 16 -> (bx ^ by) & bz;
+            case 17 -> ~(bx | by) & bz;
+            case 18 -> (bx | by) ^ bz;
+            case 19 -> ~bx & ~by & bz;
+            case 20 -> (bx & ~bz) | (by & bz);
+            case 21 -> ~(bx & by) & (bx | bz);
+            default -> 0L;
+        };
+    }
+
+    private static String synthesize3VarMbaBody(String op, boolean is64, Random r, int shareOff) {
+        int[] target = new int[8];
+        for (int b = 0; b < 8; b++) {
+            int x = (b >>> 2) & 1;
+            int y = (b >>> 1) & 1;
+            target[b] = switch (op) {
+                case "add" -> x + y;
+                case "sub" -> x - y;
+                case "xor" -> x ^ y;
+                case "and" -> x & y;
+                case "or" -> x | y;
+                default -> throw new IllegalArgumentException(op);
+            };
+        }
+
+        List<Integer> extras = new ArrayList<>();
+        for (int k = 8; k <= 21; k++) {
+            extras.add(k);
+        }
+        Collections.shuffle(extras, r);
+        int[] choices = new int[]{-5, -3, -2, -1, 1, 2, 3, 5};
+        List<MbaTerm> terms = new ArrayList<>(12);
+        int[] res = target.clone();
+        for (int i = 0; i < 4; i++) {
+            int kind = extras.get(i);
+            int coeff = choices[r.nextInt(choices.length)];
+            int[] tv = truthOf(kind);
+            for (int b = 0; b < 8; b++) {
+                res[b] -= coeff * tv[b];
+            }
+            terms.add(new MbaTerm(kind, exprForKind(kind, false), exprForKind(kind, true), tv, coeff));
+        }
+
+        int[] mobius = new int[8];
+        mobius[0] = res[0];
+        mobius[1] = res[4] - res[0];
+        mobius[2] = res[2] - res[0];
+        mobius[3] = res[1] - res[0];
+        mobius[4] = res[6] - res[4] - res[2] + res[0];
+        mobius[5] = res[5] - res[4] - res[1] + res[0];
+        mobius[6] = res[3] - res[2] - res[1] + res[0];
+        mobius[7] = res[7] - res[6] - res[5] - res[3] + res[4] + res[2] + res[1] - res[0];
+
+        for (int k = 0; k < 8; k++) {
+            if (mobius[k] != 0) {
+                terms.add(new MbaTerm(k, exprForKind(k, false), exprForKind(k, true), truthOf(k), mobius[k]));
+            }
+        }
+        Collections.shuffle(terms, r);
+
+        long[] edges = new long[]{0L, 1L, -1L, 0x80000000L, 0x7FFFFFFFL, Long.MIN_VALUE, Long.MAX_VALUE};
+        for (int t = 0; t < 128; t++) {
+            long x = t < edges.length ? edges[t] : r.nextLong();
+            long y = t < edges.length ? edges[(t + 3) % edges.length] : r.nextLong();
+            long z = r.nextLong();
+            long acc = 0L;
+            for (MbaTerm term : terms) {
+                acc += (long) term.coeff * evalKind64(term.kind, x, y, z);
+            }
+            long expected = switch (op) {
+                case "add" -> x + y;
+                case "sub" -> x - y;
+                case "xor" -> x ^ y;
+                case "and" -> x & y;
+                case "or" -> x | y;
+                default -> 0L;
+            };
+            if (is64) {
+                if (acc != expected) {
+                    throw new IllegalStateException("64-bit MBA synthesis check failed for " + op);
+                }
+            } else {
+                if ((int) acc != (int) expected) {
+                    throw new IllegalStateException("32-bit MBA synthesis check failed for " + op);
+                }
+            }
+        }
+
+        String ty = is64 ? "uint64_t" : "uint32_t";
+        String bar = is64 ? "kn_bar64" : "kn_bar32";
+        String suf = is64 ? "ULL" : "u";
+        int mid = Math.max(1, terms.size() / 2);
+
+        StringBuilder sb = new StringBuilder(512);
+        if (is64) {
+            sb.append("    uint64_t bx = kn_bar64(x), by = kn_bar64(y), bz = kn_bar64(kn_rt_shares[(s + ")
+                    .append(shareOff).append("u) & 63u]);\n");
+        } else {
+            sb.append("    uint32_t bx = kn_bar32(x), by = kn_bar32(y), bz = kn_bar32((uint32_t)kn_rt_shares[(s + ")
+                    .append(shareOff).append("u) & 63u]);\n");
+        }
+        sb.append("    ").append(ty).append(" p0 = 0").append(suf);
+        for (int i = 0; i < mid; i++) {
+            appendMbaTerm(sb, terms.get(i), is64, suf);
+        }
+        sb.append(";\n");
+        sb.append("    ").append(ty).append(" p1 = 0").append(suf);
+        for (int i = mid; i < terms.size(); i++) {
+            appendMbaTerm(sb, terms.get(i), is64, suf);
+        }
+        sb.append(";\n");
+        sb.append("    return ").append(bar).append("(p0) + ").append(bar).append("(p1);\n");
+        return sb.toString();
+    }
+
+    private static void appendMbaTerm(StringBuilder sb, MbaTerm term, boolean is64, String suf) {
+        String e = is64 ? term.expr64 : term.expr32;
+        int c = term.coeff;
+        if (c == 1) {
+            sb.append(" + ").append(e);
+        } else if (c == -1) {
+            sb.append(" - ").append(e);
+        } else if (c > 1) {
+            sb.append(" + ").append(c).append(suf).append(" * ").append(e);
+        } else {
+            sb.append(" - ").append(-c).append(suf).append(" * ").append(e);
+        }
+    }
+
+    private int[] pickDistinctSlots(int count) {
+        int[] res = new int[count];
+        for (int i = 0; i < count; i++) {
+            int candidate;
+            boolean dup;
+            do {
+                candidate = this.rng.nextInt(64);
+                dup = false;
+                for (int j = 0; j < i; j++) {
+                    if (res[j] == candidate) {
+                        dup = true;
+                        break;
+                    }
+                }
+            } while (dup);
+            res[i] = candidate;
+        }
+        return res;
+    }
+
+    public long masterKey() {
+        return this.masterKey;
     }
 
     public long runtimeXor() {
         return this.runtimeXor;
     }
 
+    public long shareSalt() {
+        return this.shareSalt;
+    }
+
     public int flowMask() {
         return this.flowMask;
+    }
+
+    public long idxMul() {
+        return this.idxMul;
+    }
+
+    public long rdataInit() {
+        return this.rdataInit;
+    }
+
+    public long loaderInit() {
+        return this.loaderInit;
+    }
+
+    public long regMaskMul() {
+        return this.regMaskMul;
+    }
+
+    public long regMaskAdd() {
+        return this.regMaskAdd;
+    }
+
+    public long vmFbMul() {
+        return this.vmFbMul;
+    }
+
+    public int vmFbRot() {
+        return this.vmFbRot;
+    }
+
+    public int vmRkRot() {
+        return this.vmRkRot;
+    }
+
+    public long expectedShare(int index) {
+        return this.expectedShares[index & 63];
+    }
+
+    public int poly32S0() {
+        return this.poly32S0;
+    }
+
+    public int poly32S1() {
+        return this.poly32S1;
+    }
+
+    public int poly32S2() {
+        return this.poly32S2;
+    }
+
+    public int poly64S0() {
+        return this.poly64S0;
+    }
+
+    public int poly64S1() {
+        return this.poly64S1;
+    }
+
+    public int poly64S2() {
+        return this.poly64S2;
+    }
+
+    public int uleSlot() {
+        reserveInternalStrings();
+        return this.uleSlot;
+    }
+
+    public int uleNameId() {
+        reserveInternalStrings();
+        return this.uleNameId;
+    }
+
+    public int regFailMsgId() {
+        reserveInternalStrings();
+        return this.regFailMsgId;
+    }
+
+    public long mix64(long x) {
+        x += this.mixGamma;
+        x = (x ^ (x >>> this.mixS1)) * this.mixM1;
+        x = (x ^ (x >>> this.mixS2)) * this.mixM2;
+        return x ^ (x >>> this.mixS3);
+    }
+
+    public int stepMix32(int st, int rk) {
+        int mix = (st * this.stepMul1) ^ Integer.rotateLeft(rk, this.stepRot);
+        mix ^= (mix >>> this.stepShift);
+        mix *= this.stepMul2;
+        return mix;
+    }
+
+    public long hashBytesWithPool(byte[] data) {
+        long h = this.loaderInit ^ (long) data.length;
+        for (int i = 0; i < data.length; i++) {
+            h = mix64(h ^ (data[i] & 0xFFL) ^ ((long) i << 8));
+        }
+        return h;
+    }
+
+    public void reserveInternalStrings() {
+        if (this.internalReserved) {
+            return;
+        }
+        this.internalReserved = true;
+        this.aioobeSlot = classSlot("java/lang/ArrayIndexOutOfBoundsException");
+        this.aioobeNameId = internString("java/lang/ArrayIndexOutOfBoundsException");
+        this.uleSlot = classSlot("java/lang/UnsatisfiedLinkError");
+        this.uleNameId = internString("java/lang/UnsatisfiedLinkError");
+        this.regFailMsgId = internString("RegisterNatives failed");
+        this.adProcStatusId = internString("/proc/self/status");
+        this.adTracerPidId = internString("TracerPid:");
+        this.adProcMapsId = internString("/proc/self/maps");
+        this.adJdwpDllId = internString("jdwp.dll");
+        this.adInstrDllId = internString("instrument.dll");
+        this.adFridaAgentId = internString("frida-agent.dll");
+        this.adFridaGadgetId = internString("frida-gadget.dll");
+        this.adLibJdwpId = internString("libjdwp");
+        this.adLibInstrId = internString("libinstrument");
+        this.adFridaId = internString("frida");
     }
 
     public int internString(String value) {
@@ -60,11 +661,45 @@ public final class NativeMetaPool {
         int offset = this.encryptedBytes.size();
         long nonce = this.rng.nextLong();
         for (int i = 0; i < mutf8.length; i++) {
-            int mask = (int) (splitMix64(this.masterKey ^ nonce ^ ((long) id << 32) ^ (long) i) & 0xFFL);
+            int mask = (int) (mix64(this.masterKey ^ nonce ^ ((long) id << 32) ^ (long) i) & 0xFFL);
             this.encryptedBytes.write((mutf8[i] & 0xFF) ^ mask);
         }
         this.entries.add(new Entry(offset, mutf8.length, nonce));
         this.stringIds.put(value, id);
+        return id;
+    }
+
+    public int hoistIntArray(int[] values) {
+        reserveInternalStrings();
+        int id = this.hoistEntries.size();
+        int offset = this.hoistBytes.size();
+        long nonce = this.rng.nextLong();
+        int lenSlot = this.rng.nextInt(64);
+        int encLen = values.length ^ ((int) this.expectedShares[lenSlot]);
+        for (int i = 0; i < values.length; i++) {
+            int mask = (int) mix64(this.masterKey ^ nonce ^ ((long) id << 32) ^ (long) i);
+            int enc = values[i] ^ mask;
+            this.hoistBytes.write(enc & 0xFF);
+            this.hoistBytes.write((enc >>> 8) & 0xFF);
+            this.hoistBytes.write((enc >>> 16) & 0xFF);
+            this.hoistBytes.write((enc >>> 24) & 0xFF);
+        }
+        this.hoistEntries.add(new HoistEntry(offset, encLen, lenSlot, 4, nonce));
+        return id;
+    }
+
+    public int hoistByteArray(byte[] values) {
+        reserveInternalStrings();
+        int id = this.hoistEntries.size();
+        int offset = this.hoistBytes.size();
+        long nonce = this.rng.nextLong();
+        int lenSlot = this.rng.nextInt(64);
+        int encLen = values.length ^ ((int) this.expectedShares[lenSlot]);
+        for (int i = 0; i < values.length; i++) {
+            int mask = (int) (mix64(this.masterKey ^ nonce ^ ((long) id << 32) ^ (long) i) & 0xFFL);
+            this.hoistBytes.write((values[i] & 0xFF) ^ mask);
+        }
+        this.hoistEntries.add(new HoistEntry(offset, encLen, lenSlot, 1, nonce));
         return id;
     }
 
@@ -115,11 +750,33 @@ public final class NativeMetaPool {
         return this.rng.nextInt();
     }
 
-    public static long splitMix64(long x) {
-        x += 0x9E3779B97F4A7C15L;
-        x = (x ^ (x >>> 30)) * 0xBF58476D1CE4E5B9L;
-        x = (x ^ (x >>> 27)) * 0x94D049BB133111EBL;
-        return x ^ (x >>> 31);
+    public int nextInt(int bound) {
+        return this.rng.nextInt(bound);
+    }
+
+    public long computeRdataHash(int[] vmCodeWords) {
+        byte[] mp = this.encryptedBytes.toByteArray();
+        byte[] hd = this.hoistBytes.toByteArray();
+        int mpLen = mp.length;
+        int vmLen = vmCodeWords != null ? vmCodeWords.length : 0;
+        int hdLen = hd.length;
+        long h = this.rdataInit;
+        for (int i = 0; i < mpLen; i++) {
+            h = mix64(h ^ (mp[i] & 0xFFL) ^ ((long) i << 8));
+        }
+        for (int i = 0; i < vmLen; i++) {
+            h = mix64(h ^ (vmCodeWords[i] & 0xFFFFFFFFL) ^ ((long) i << 16));
+        }
+        for (int i = 0; i < hdLen; i++) {
+            h = mix64(h ^ (hd[i] & 0xFFL) ^ ((long) i << 24));
+        }
+        for (int i = 0; i < 256; i++) {
+            h = mix64(h ^ (this.wbXor[i] & 0xFFL) ^ ((long) (this.wbAnd[i] & 0xFF) << 8) ^ ((long) (this.wbOr[i] & 0xFF) << 16) ^ ((long) i << 32));
+        }
+        for (int i = 0; i < 512; i++) {
+            h = mix64(h ^ (this.wbAdd[i] & 0xFFL) ^ ((long) i << 40));
+        }
+        return h;
     }
 
     public static byte[] toModifiedUtf8(String value) {
@@ -157,19 +814,217 @@ public final class NativeMetaPool {
         return core.startsWith("java/") || core.startsWith("javax/");
     }
 
+    private static void emitByteArray(StringBuilder out, String decl, byte[] arr) {
+        out.append(decl).append(" = {");
+        for (int i = 0; i < arr.length; i++) {
+            if (i > 0) out.append(',');
+            if (i % 24 == 0) out.append('\n').append("    ");
+            out.append(arr[i] & 0xFF);
+        }
+        out.append("\n};\n");
+    }
+
+    public String emitInlineHelpers(boolean singleTu) {
+        StringBuilder out = new StringBuilder(8192);
+        out.append("typedef void (JNICALL *kn_generic_fn)(void);\n")
+                .append("static inline uintptr_t kn_fn_addr(kn_generic_fn f) { uintptr_t u = 0; memcpy(&u, &f, sizeof(u)); return u; }\n")
+                .append("static inline void *kn_addr_ptr(uintptr_t u) { void *p = NULL; memcpy(&p, &u, sizeof(p)); return p; }\n")
+                .append("static inline uint32_t kn_rotl32(uint32_t x, uint32_t r) { r &= 31u; return r ? ((x << r) | (x >> (32u - r))) : x; }\n");
+
+        if (singleTu) {
+            out.append("#ifdef _MSC_VER\n")
+                    .append("static __declspec(noinline) uint32_t kn_bar32(uint32_t x) {\n")
+                    .append("    uint32_t idx = x & 63u;\n")
+                    .append("    uint64_t a = kn_rt_shares[idx];\n")
+                    .append("    _ReadWriteBarrier();\n")
+                    .append("    uint64_t b = kn_rt_shares[idx];\n")
+                    .append("    return x ^ (uint32_t)(a ^ b);\n")
+                    .append("}\n")
+                    .append("static __declspec(noinline) uint64_t kn_bar64(uint64_t x) {\n")
+                    .append("    uint32_t idx = (uint32_t)(x & 63u);\n")
+                    .append("    uint64_t a = kn_rt_shares[idx];\n")
+                    .append("    _ReadWriteBarrier();\n")
+                    .append("    uint64_t b = kn_rt_shares[idx];\n")
+                    .append("    return x ^ (a ^ b);\n")
+                    .append("}\n")
+                    .append("#else\n")
+                    .append("static inline uint32_t kn_bar32(uint32_t x) { __asm__ volatile(\"\" : \"+r\"(x)); return x; }\n")
+                    .append("static inline uint64_t kn_bar64(uint64_t x) { __asm__ volatile(\"\" : \"+r\"(x)); return x; }\n")
+                    .append("#endif\n");
+        } else {
+            out.append("#ifdef _MSC_VER\n")
+                    .append("extern uint32_t kn_bar32(uint32_t x);\n")
+                    .append("extern uint64_t kn_bar64(uint64_t x);\n")
+                    .append("#else\n")
+                    .append("static inline uint32_t kn_bar32(uint32_t x) { __asm__ volatile(\"\" : \"+r\"(x)); return x; }\n")
+                    .append("static inline uint64_t kn_bar64(uint64_t x) { __asm__ volatile(\"\" : \"+r\"(x)); return x; }\n")
+                    .append("#endif\n");
+        }
+
+        out.append("static inline uint32_t kn_poly_dec32(uint32_t x) {\n")
+                .append("    uint32_t k0 = (uint32_t)kn_rt_shares[").append(this.poly32S0).append("];\n")
+                .append("    uint32_t k1 = (uint32_t)kn_rt_shares[").append(this.poly32S1).append("] | 1u;\n")
+                .append("    uint32_t k2 = (uint32_t)kn_rt_shares[").append(this.poly32S2).append("] & ~1u;\n")
+                .append("    return k0 + x * (k1 + x * k2);\n")
+                .append("}\n")
+                .append("static inline uint64_t kn_poly_dec64(uint64_t x) {\n")
+                .append("    uint64_t k0 = kn_rt_shares[").append(this.poly64S0).append("];\n")
+                .append("    uint64_t k1 = kn_rt_shares[").append(this.poly64S1).append("] | 1ULL;\n")
+                .append("    uint64_t k2 = kn_rt_shares[").append(this.poly64S2).append("] & ~1ULL;\n")
+                .append("    return k0 + x * (k1 + x * k2);\n")
+                .append("}\n")
+                .append("static inline uint32_t kn_bij32(uint32_t x) {\n")
+                .append("    uint32_t bx = kn_bar32(x);\n")
+                .append("    uint32_t k0 = ").append(Integer.toUnsignedString(this.bijA0Enc))
+                .append("u + (uint32_t)kn_rt_shares[").append(this.bijS0).append("];\n")
+                .append("    return kn_bar32(((").append(Integer.toUnsignedString(this.bijA3))
+                .append("u * bx + ").append(Integer.toUnsignedString(this.bijA2))
+                .append("u) * bx + ").append(Integer.toUnsignedString(this.bijA1))
+                .append("u) * bx + k0);\n")
+                .append("}\n")
+                .append("static inline uint32_t kn_bij32_twin(uint32_t x) {\n")
+                .append("    uint32_t bx = kn_bar32(x);\n")
+                .append("    uint32_t bx2 = bx * bx;\n")
+                .append("    uint32_t s = (uint32_t)kn_rt_shares[").append(this.bijS1).append("];\n")
+                .append("    uint32_t v = (").append(Integer.toUnsignedString(this.bijB0Enc))
+                .append("u + ").append(Integer.toUnsignedString(this.bijB1))
+                .append("u * bx + ").append(Integer.toUnsignedString(this.bijB2))
+                .append("u * bx2 + ").append(Integer.toUnsignedString(this.bijB3))
+                .append("u * (bx2 * bx)) - s;\n")
+                .append("    return kn_bar32(v);\n")
+                .append("}\n")
+                .append("static inline uint32_t kn_step_state(uint32_t st, uint32_t rk, uint32_t delta) {\n")
+                .append("    uint32_t mix = kn_bar32((st * ").append(Integer.toUnsignedString(this.stepMul1))
+                .append("u) ^ kn_rotl32(rk, ").append(this.stepRot).append("u));\n")
+                .append("    mix ^= mix >> ").append(this.stepShift).append("u;\n")
+                .append("    mix *= ").append(Integer.toUnsignedString(this.stepMul2)).append("u;\n")
+                .append("    return mix ^ delta;\n")
+                .append("}\n")
+                .append("static inline uint32_t kn_wb_xor32(uint32_t x, uint32_t y) {\n")
+                .append("    uint32_t wbs = kn_bar32((uint32_t)kn_rt_shares[").append(this.wbShareSlot).append("]);\n")
+                .append("    uint32_t ia = wbs & 0xFu, ib = (wbs >> 4) & 0xFu, om = (wbs >> 8) & 0xFu, em = (wbs >> 24) & 0xFFu;\n")
+                .append("    uint32_t out = 0u;\n")
+                .append("    for (uint32_t sh = 0u; sh < 32u; sh += 4u) {\n")
+                .append("        uint32_t na = ((x >> sh) & 0xFu) ^ ia, nb = ((y >> sh) & 0xFu) ^ ib;\n")
+                .append("        out |= ((((uint32_t)kn_wb_xor[(na << 4) | nb] ^ em ^ om) & 0xFu) << sh);\n")
+                .append("    }\n")
+                .append("    return out;\n")
+                .append("}\n")
+                .append("static inline uint32_t kn_wb_and32(uint32_t x, uint32_t y) {\n")
+                .append("    uint32_t wbs = kn_bar32((uint32_t)kn_rt_shares[").append(this.wbShareSlot).append("]);\n")
+                .append("    uint32_t ia = wbs & 0xFu, ib = (wbs >> 4) & 0xFu, om = (wbs >> 12) & 0xFu, em = (wbs >> 24) & 0xFFu;\n")
+                .append("    uint32_t out = 0u;\n")
+                .append("    for (uint32_t sh = 0u; sh < 32u; sh += 4u) {\n")
+                .append("        uint32_t na = ((x >> sh) & 0xFu) ^ ia, nb = ((y >> sh) & 0xFu) ^ ib;\n")
+                .append("        out |= ((((uint32_t)kn_wb_and[(na << 4) | nb] ^ em ^ om) & 0xFu) << sh);\n")
+                .append("    }\n")
+                .append("    return out;\n")
+                .append("}\n")
+                .append("static inline uint32_t kn_wb_or32(uint32_t x, uint32_t y) {\n")
+                .append("    uint32_t wbs = kn_bar32((uint32_t)kn_rt_shares[").append(this.wbShareSlot).append("]);\n")
+                .append("    uint32_t ia = wbs & 0xFu, ib = (wbs >> 4) & 0xFu, om = (wbs >> 16) & 0xFu, em = (wbs >> 24) & 0xFFu;\n")
+                .append("    uint32_t out = 0u;\n")
+                .append("    for (uint32_t sh = 0u; sh < 32u; sh += 4u) {\n")
+                .append("        uint32_t na = ((x >> sh) & 0xFu) ^ ia, nb = ((y >> sh) & 0xFu) ^ ib;\n")
+                .append("        out |= ((((uint32_t)kn_wb_or[(na << 4) | nb] ^ em ^ om) & 0xFu) << sh);\n")
+                .append("    }\n")
+                .append("    return out;\n")
+                .append("}\n")
+                .append("static inline uint32_t kn_wb_add32(uint32_t x, uint32_t y) {\n")
+                .append("    uint32_t wbs = kn_bar32((uint32_t)kn_rt_shares[").append(this.wbShareSlot).append("]);\n")
+                .append("    uint32_t ia = wbs & 0xFu, ib = (wbs >> 4) & 0xFu, om = (wbs >> 20) & 0xFu, em = (wbs >> 24) & 0xFFu;\n")
+                .append("    uint32_t c = 0u, out = 0u;\n")
+                .append("    for (uint32_t sh = 0u; sh < 32u; sh += 4u) {\n")
+                .append("        uint32_t na = ((x >> sh) & 0xFu) ^ ia, nb = ((y >> sh) & 0xFu) ^ ib;\n")
+                .append("        uint32_t raw = (uint32_t)kn_wb_add[((c ^ (ia & 1u)) << 8) | (na << 4) | nb] ^ em;\n")
+                .append("        c = (raw >> 4) & 1u;\n")
+                .append("        out |= (((raw & 0xFu) ^ om) << sh);\n")
+                .append("    }\n")
+                .append("    return out;\n")
+                .append("}\n")
+                .append("static inline uint32_t kn_wb_sub32(uint32_t x, uint32_t y) {\n")
+                .append("    uint32_t wbs = kn_bar32((uint32_t)kn_rt_shares[").append(this.wbShareSlot).append("]);\n")
+                .append("    uint32_t ia = wbs & 0xFu, ib = (wbs >> 4) & 0xFu, om = (wbs >> 20) & 0xFu, em = (wbs >> 24) & 0xFFu;\n")
+                .append("    uint32_t ny = ~y, c = 1u, out = 0u;\n")
+                .append("    for (uint32_t sh = 0u; sh < 32u; sh += 4u) {\n")
+                .append("        uint32_t na = ((x >> sh) & 0xFu) ^ ia, nb = ((ny >> sh) & 0xFu) ^ ib;\n")
+                .append("        uint32_t raw = (uint32_t)kn_wb_add[((c ^ (ia & 1u)) << 8) | (na << 4) | nb] ^ em;\n")
+                .append("        c = (raw >> 4) & 1u;\n")
+                .append("        out |= (((raw & 0xFu) ^ om) << sh);\n")
+                .append("    }\n")
+                .append("    return out;\n")
+                .append("}\n")
+                .append("static inline uint32_t kn_mba_add32(uint32_t x, uint32_t y, uint32_t s) {\n").append(this.mba1Add32).append("}\n")
+                .append("static inline uint32_t kn_mba_sub32(uint32_t x, uint32_t y, uint32_t s) {\n").append(this.mba1Sub32).append("}\n")
+                .append("static inline uint32_t kn_mba_xor32(uint32_t x, uint32_t y, uint32_t s) {\n").append(this.mba1Xor32).append("}\n")
+                .append("static inline uint32_t kn_mba_and32(uint32_t x, uint32_t y, uint32_t s) {\n").append(this.mba1And32).append("}\n")
+                .append("static inline uint32_t kn_mba_or32(uint32_t x, uint32_t y, uint32_t s) {\n").append(this.mba1Or32).append("}\n")
+                .append("static inline uint32_t kn_mba2_add32(uint32_t x, uint32_t y, uint32_t s) {\n").append(this.mba2Add32).append("}\n")
+                .append("static inline uint32_t kn_mba2_sub32(uint32_t x, uint32_t y, uint32_t s) {\n").append(this.mba2Sub32).append("}\n")
+                .append("static inline uint32_t kn_mba2_xor32(uint32_t x, uint32_t y, uint32_t s) {\n").append(this.mba2Xor32).append("}\n")
+                .append("static inline uint32_t kn_mba2_and32(uint32_t x, uint32_t y, uint32_t s) {\n").append(this.mba2And32).append("}\n")
+                .append("static inline uint32_t kn_mba2_or32(uint32_t x, uint32_t y, uint32_t s) {\n").append(this.mba2Or32).append("}\n")
+                .append("static inline uint32_t kn_mba_mul32(uint32_t x, uint32_t y, uint32_t s) {\n")
+                .append("    uint32_t r1 = (uint32_t)kn_rt_shares[s & 63u];\n")
+                .append("    uint32_t r2 = (uint32_t)kn_rt_shares[(s + 23u) & 63u];\n")
+                .append("    uint32_t xp = kn_bar32(kn_mba_add32(x, r1, s + 3u));\n")
+                .append("    uint32_t yp = kn_bar32(kn_mba_add32(y, r2, s + 5u));\n")
+                .append("    uint32_t t0 = kn_mba_sub32(xp * yp, xp * r2, s + 7u);\n")
+                .append("    uint32_t t1 = kn_mba_sub32(t0, r1 * yp, s + 11u);\n")
+                .append("    return kn_mba_add32(t1, r1 * r2, s + 13u);\n")
+                .append("}\n")
+                .append("static inline uint32_t kn_mba2_mul32(uint32_t x, uint32_t y, uint32_t s) {\n")
+                .append("    uint32_t r1 = (uint32_t)kn_rt_shares[(s + 9u) & 63u];\n")
+                .append("    uint32_t r2 = (uint32_t)kn_rt_shares[(s + 35u) & 63u];\n")
+                .append("    uint32_t xp = kn_bar32(kn_wb_add32(x, r1));\n")
+                .append("    uint32_t yp = kn_bar32(kn_wb_add32(y, r2));\n")
+                .append("    return kn_wb_add32(kn_wb_sub32(kn_wb_sub32(xp * yp, xp * r2), r1 * yp), r1 * r2);\n")
+                .append("}\n")
+                .append("static inline uint32_t kn_mba_neg32(uint32_t x, uint32_t s) {\n")
+                .append("    return kn_mba_sub32(0u, x, s);\n")
+                .append("}\n")
+                .append("static inline uint64_t kn_mba_add64(uint64_t x, uint64_t y, uint32_t s) {\n").append(this.mba1Add64).append("}\n")
+                .append("static inline uint64_t kn_mba_sub64(uint64_t x, uint64_t y, uint32_t s) {\n").append(this.mba1Sub64).append("}\n")
+                .append("static inline uint64_t kn_mba_xor64(uint64_t x, uint64_t y, uint32_t s) {\n").append(this.mba1Xor64).append("}\n")
+                .append("static inline uint64_t kn_mba2_add64(uint64_t x, uint64_t y, uint32_t s) {\n").append(this.mba2Add64).append("}\n")
+                .append("static inline uint64_t kn_mba2_sub64(uint64_t x, uint64_t y, uint32_t s) {\n").append(this.mba2Sub64).append("}\n")
+                .append("static inline uint64_t kn_mba2_xor64(uint64_t x, uint64_t y, uint32_t s) {\n").append(this.mba2Xor64).append("}\n")
+                .append("static inline int kn_mba_cmp32(jint a, jint b, int op, uint32_t s) {\n")
+                .append("    uint32_t sm = kn_bar32((uint32_t)kn_rt_shares[").append(this.signMaskSlot)
+                .append("]) ^ ").append(Integer.toUnsignedString(this.signMaskEnc)).append("u;\n")
+                .append("    if (op == 0) {\n")
+                .append("        uint32_t d = kn_mba_xor32((uint32_t)a, (uint32_t)b, s);\n")
+                .append("        return (int)(1u ^ ((d | (0u - d)) >> 31));\n")
+                .append("    }\n")
+                .append("    if (op == 1) {\n")
+                .append("        uint32_t d = kn_mba_xor32((uint32_t)a, (uint32_t)b, s);\n")
+                .append("        return (int)((d | (0u - d)) >> 31);\n")
+                .append("    }\n")
+                .append("    uint64_t ua = (uint64_t)kn_mba_xor32((uint32_t)a, sm, s);\n")
+                .append("    uint64_t ub = (uint64_t)kn_mba_xor32((uint32_t)b, sm, s + 7u);\n")
+                .append("    if (op == 2) return (int)(kn_mba_sub64(ua, ub, s + 13u) >> 63);\n")
+                .append("    if (op == 3) return (int)(1ULL ^ (kn_mba_sub64(ua, ub, s + 13u) >> 63));\n")
+                .append("    if (op == 4) return (int)(kn_mba_sub64(ub, ua, s + 13u) >> 63);\n")
+                .append("    return (int)(1ULL ^ (kn_mba_sub64(ub, ua, s + 13u) >> 63));\n")
+                .append("}\n\n");
+        return out.toString();
+    }
+
     public String emitC() {
         return emitC(true);
     }
 
     public String emitC(boolean isStaticLinkage) {
+        reserveInternalStrings();
         String lk = isStaticLinkage ? "static " : "";
         byte[] bytes = this.encryptedBytes.toByteArray();
+        byte[] hbytes = this.hoistBytes.toByteArray();
         int classCount = Math.max(1, this.classSlots.size());
         int methodCount = Math.max(1, this.methodSlots.size());
         int fieldCount = Math.max(1, this.fieldSlots.size());
         long storedMaster = this.masterKey ^ this.runtimeXor;
 
-        StringBuilder out = new StringBuilder(Math.max(6144, bytes.length * 4 + 3072));
+        StringBuilder out = new StringBuilder(Math.max(12288, bytes.length * 4 + hbytes.length * 4 + 8192));
         out.append("#ifdef _MSC_VER\n")
                 .append("#include <intrin.h>\n")
                 .append("static void *kn_ptr_load(void *volatile *slot) {\n")
@@ -214,13 +1069,46 @@ public final class NativeMetaPool {
                 .append("#endif\n\n");
 
         out.append("typedef struct { uint32_t off; uint32_t len; uint64_t nonce; } KnMeta;\n");
+        out.append("typedef struct { uint32_t off; uint32_t enc_len; uint8_t len_slot; uint8_t elem_size; uint64_t nonce; } KnHoist;\n");
+        out.append(lk).append("volatile uint64_t kn_rt_shares[64];\n");
+        out.append(lk).append("volatile uint32_t kn_flow_mask = 0u;\n");
+        out.append("static volatile uint64_t kn_rt_key = 0ULL;\n");
+        out.append("static volatile uint32_t kn_probe_tick = 0u;\n");
+
+        emitByteArray(out, lk + "const uint8_t kn_wb_xor[256]", this.wbXor);
+        emitByteArray(out, lk + "const uint8_t kn_wb_and[256]", this.wbAnd);
+        emitByteArray(out, lk + "const uint8_t kn_wb_or[256]", this.wbOr);
+        emitByteArray(out, lk + "const uint8_t kn_wb_add[512]", this.wbAdd);
+
+        if (isStaticLinkage) {
+            out.append(emitInlineHelpers(true));
+        } else {
+            out.append("#ifdef _MSC_VER\n")
+                    .append("__declspec(noinline) uint32_t kn_bar32(uint32_t x) {\n")
+                    .append("    uint32_t idx = x & 63u;\n")
+                    .append("    uint64_t a = kn_rt_shares[idx];\n")
+                    .append("    _ReadWriteBarrier();\n")
+                    .append("    uint64_t b = kn_rt_shares[idx];\n")
+                    .append("    return x ^ (uint32_t)(a ^ b);\n")
+                    .append("}\n")
+                    .append("__declspec(noinline) uint64_t kn_bar64(uint64_t x) {\n")
+                    .append("    uint32_t idx = (uint32_t)(x & 63u);\n")
+                    .append("    uint64_t a = kn_rt_shares[idx];\n")
+                    .append("    _ReadWriteBarrier();\n")
+                    .append("    uint64_t b = kn_rt_shares[idx];\n")
+                    .append("    return x ^ (a ^ b);\n")
+                    .append("}\n")
+                    .append("#endif\n");
+        }
+
         out.append(lk).append("uint64_t kn_sm64(uint64_t x) {\n")
-                .append("    x += 0x9E3779B97F4A7C15ULL;\n")
-                .append("    x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ULL;\n")
-                .append("    x = (x ^ (x >> 27)) * 0x94D049BB133111EBULL;\n")
-                .append("    return x ^ (x >> 31);\n")
+                .append("    x += 0x").append(Long.toHexString(this.mixGamma)).append("ULL;\n")
+                .append("    x = (x ^ (x >> ").append(this.mixS1).append(")) * 0x").append(Long.toHexString(this.mixM1)).append("ULL;\n")
+                .append("    x = (x ^ (x >> ").append(this.mixS2).append(")) * 0x").append(Long.toHexString(this.mixM2)).append("ULL;\n")
+                .append("    return x ^ (x >> ").append(this.mixS3).append(");\n")
                 .append("}\n");
 
+        out.append("#define KN_MP_LEN ").append(bytes.length).append("u\n");
         out.append("static const uint8_t kn_mp[").append(Math.max(1, bytes.length)).append("] = {");
         if (bytes.length == 0) {
             out.append('0');
@@ -241,6 +1129,33 @@ public final class NativeMetaPool {
                 Entry e = this.entries.get(i);
                 out.append("    {").append(e.offset).append("u, ").append(e.length).append("u, 0x")
                         .append(Long.toHexString(e.nonce)).append("ULL},\n");
+            }
+        }
+        out.append("};\n");
+
+        out.append("#define KN_HOIST_DATA_LEN ").append(hbytes.length).append("u\n");
+        out.append("#define KN_HOIST_COUNT ").append(this.hoistEntries.size()).append("u\n");
+        out.append("static const uint8_t kn_hoist_data[").append(Math.max(1, hbytes.length)).append("] = {");
+        if (hbytes.length == 0) {
+            out.append('0');
+        } else {
+            for (int i = 0; i < hbytes.length; i++) {
+                if (i > 0) out.append(',');
+                if (i % 24 == 0) out.append('\n').append("    ");
+                out.append(hbytes[i] & 0xFF);
+            }
+        }
+        out.append("\n};\n");
+        out.append("static const KnHoist kn_hoist_tbl[").append(Math.max(1, this.hoistEntries.size())).append("] = {\n");
+        if (this.hoistEntries.isEmpty()) {
+            out.append("    {0u, 0u, 0u, 4u, 0ULL}\n");
+        } else {
+            for (HoistEntry h : this.hoistEntries) {
+                out.append("    {").append(h.offset).append("u, ")
+                        .append(Integer.toUnsignedString(h.encLen)).append("u, ")
+                        .append(h.lenSlot).append("u, ")
+                        .append(h.elemSize).append("u, 0x")
+                        .append(Long.toHexString(h.nonce)).append("ULL},\n");
             }
         }
         out.append("};\n");
@@ -289,13 +1204,21 @@ public final class NativeMetaPool {
         out.append("static void *volatile kn_mc[KN_MC_LEN];\n");
         out.append("static void *volatile kn_fc[KN_FC_LEN];\n");
         out.append("static const uint64_t kn_mk_enc = 0x").append(Long.toHexString(storedMaster)).append("ULL;\n");
-        out.append("static volatile uint64_t kn_rt_key = 0ULL;\n");
-        out.append(lk).append("volatile uint32_t kn_flow_mask = 0u;\n");
+        out.append("static const uint64_t kn_share_salt = 0x").append(Long.toHexString(this.shareSalt)).append("ULL;\n");
         out.append(lk).append("uint64_t kn_rt_load(void) { return kn_u64_load(&kn_rt_key); }\n\n");
 
         out.append(lk).append("void kn_wipe(void *ptr, size_t n) {\n")
                 .append("    volatile uint8_t *p = (volatile uint8_t *)ptr;\n")
                 .append("    for (size_t i = 0; i < n; i++) p[i] = 0;\n")
+                .append("}\n")
+                .append("static void kn_poison_apply(uint32_t bits) {\n")
+                .append("    if (bits == 0u) return;\n")
+                .append("    uint64_t salt = kn_sm64((uint64_t)bits * 0x").append(Long.toHexString(this.idxMul)).append("ULL);\n")
+                .append("    kn_u64_store(&kn_rt_key, kn_u64_load(&kn_rt_key) ^ salt);\n")
+                .append("    kn_flow_mask ^= (uint32_t)salt;\n")
+                .append("    for (uint32_t i = 0; i < 64u; i++) {\n")
+                .append("        kn_rt_shares[i] ^= kn_sm64(salt ^ ((uint64_t)i * 0x").append(Long.toHexString(this.poisonMul)).append("ULL));\n")
+                .append("    }\n")
                 .append("}\n")
                 .append(lk).append("char *kn_meta_dec(uint32_t id, char *sbuf, size_t scap, size_t *out_len) {\n")
                 .append("    KnMeta m = kn_mt[id];\n")
@@ -315,6 +1238,26 @@ public final class NativeMetaPool {
                 .append("    kn_wipe(p, len + 1u);\n")
                 .append("    if (p != sbuf) free(p);\n")
                 .append("}\n")
+                .append("static int kn_valid_mutf8(const char *s, size_t len) {\n")
+                .append("    if (s == NULL) return 0;\n")
+                .append("    const uint8_t *p = (const uint8_t *)s;\n")
+                .append("    size_t i = 0;\n")
+                .append("    while (i < len) {\n")
+                .append("        uint8_t c = p[i];\n")
+                .append("        if (c >= 0x01u && c <= 0x7Fu) { i++; continue; }\n")
+                .append("        if (c >= 0xC0u && c <= 0xDFu) {\n")
+                .append("            if (i + 1u >= len || (p[i + 1u] & 0xC0u) != 0x80u) return 0;\n")
+                .append("            i += 2u; continue;\n")
+                .append("        }\n")
+                .append("        if (c >= 0xE0u && c <= 0xEFu) {\n")
+                .append("            if (i + 2u >= len || (p[i + 1u] & 0xC0u) != 0x80u || (p[i + 2u] & 0xC0u) != 0x80u) return 0;\n")
+                .append("            i += 3u; continue;\n")
+                .append("        }\n")
+                .append("        return 0;\n")
+                .append("    }\n")
+                .append("    return 1;\n")
+                .append("}\n")
+                .append(emitAntiDebugProbes(lk))
                 .append(lk).append("jclass kn_cls(JNIEnv *env, uint32_t slot, uint32_t name_id) {\n")
                 .append("    int weak = kn_cc_weak[slot];\n")
                 .append("    void *cached = kn_ptr_load(&kn_cc[slot]);\n")
@@ -332,6 +1275,7 @@ public final class NativeMetaPool {
                 .append("    char sb[256]; size_t n = 0;\n")
                 .append("    char *s = kn_meta_dec(name_id, sb, sizeof(sb), &n);\n")
                 .append("    if (s == NULL) return NULL;\n")
+                .append("    if (!kn_valid_mutf8(s, n)) { kn_meta_free(s, sb, n); return NULL; }\n")
                 .append("    jclass local = (*env)->FindClass(env, s);\n")
                 .append("    kn_meta_free(s, sb, n);\n")
                 .append("    if (local == NULL) return NULL;\n")
@@ -374,7 +1318,7 @@ public final class NativeMetaPool {
                 .append("    char *ns = kn_meta_dec(name_id, nsb, sizeof(nsb), &nl);\n")
                 .append("    char *ds = kn_meta_dec(desc_id, dsb, sizeof(dsb), &dl);\n")
                 .append("    jmethodID m = NULL;\n")
-                .append("    if (ns != NULL && ds != NULL) {\n")
+                .append("    if (ns != NULL && ds != NULL && kn_valid_mutf8(ns, nl) && kn_valid_mutf8(ds, dl)) {\n")
                 .append("        m = is_static ? (*env)->GetStaticMethodID(env, cls, ns, ds) : (*env)->GetMethodID(env, cls, ns, ds);\n")
                 .append("    }\n")
                 .append("    kn_meta_free(ns, nsb, nl);\n")
@@ -393,7 +1337,7 @@ public final class NativeMetaPool {
                 .append("    char *ns = kn_meta_dec(name_id, nsb, sizeof(nsb), &nl);\n")
                 .append("    char *ds = kn_meta_dec(desc_id, dsb, sizeof(dsb), &dl);\n")
                 .append("    jfieldID f = NULL;\n")
-                .append("    if (ns != NULL && ds != NULL) {\n")
+                .append("    if (ns != NULL && ds != NULL && kn_valid_mutf8(ns, nl) && kn_valid_mutf8(ds, dl)) {\n")
                 .append("        f = is_static ? (*env)->GetStaticFieldID(env, cls, ns, ds) : (*env)->GetFieldID(env, cls, ns, ds);\n")
                 .append("    }\n")
                 .append("    kn_meta_free(ns, nsb, nl);\n")
@@ -404,6 +1348,53 @@ public final class NativeMetaPool {
                 .append(lk).append("void kn_throw(JNIEnv *env, uint32_t cls_slot, uint32_t cls_name_id, const char *msg) {\n")
                 .append("    jclass c = kn_cls(env, cls_slot, cls_name_id);\n")
                 .append("    if (c != NULL) { (*env)->ThrowNew(env, c, msg != NULL ? msg : \"\"); kn_cls_rel(env, cls_slot, c); }\n")
+                .append("}\n")
+                .append(lk).append("void kn_throw_id(JNIEnv *env, uint32_t cls_slot, uint32_t cls_name_id, uint32_t msg_id) {\n")
+                .append("    jclass c = kn_cls(env, cls_slot, cls_name_id);\n")
+                .append("    if (c == NULL) return;\n")
+                .append("    if (msg_id == 0xFFFFFFFFu) {\n")
+                .append("        (*env)->ThrowNew(env, c, \"\");\n")
+                .append("    } else {\n")
+                .append("        char msb[128]; size_t ml = 0;\n")
+                .append("        char *ms = kn_meta_dec(msg_id, msb, sizeof(msb), &ml);\n")
+                .append("        (*env)->ThrowNew(env, c, (ms != NULL && kn_valid_mutf8(ms, ml)) ? ms : \"\");\n")
+                .append("        kn_meta_free(ms, msb, ml);\n")
+                .append("    }\n")
+                .append("    kn_cls_rel(env, cls_slot, c);\n")
+                .append("}\n")
+                .append(lk).append("jint kn_hoist_len(uint32_t arr_id) {\n")
+                .append("    if (arr_id >= KN_HOIST_COUNT) return 0;\n")
+                .append("    KnHoist h = kn_hoist_tbl[arr_id];\n")
+                .append("    return (jint)(kn_bar32((uint32_t)kn_rt_shares[h.len_slot]) ^ h.enc_len);\n")
+                .append("}\n")
+                .append(lk).append("jint kn_hoist_i32(JNIEnv *env, uint32_t arr_id, jint idx) {\n")
+                .append("    uint32_t len = (uint32_t)kn_hoist_len(arr_id);\n")
+                .append("    if ((uint32_t)idx >= len) {\n")
+                .append("        kn_throw_id(env, ").append(this.aioobeSlot).append("u, ").append(this.aioobeNameId).append("u, 0xFFFFFFFFu);\n")
+                .append("        return 0;\n")
+                .append("    }\n")
+                .append("    KnHoist h = kn_hoist_tbl[arr_id];\n")
+                .append("    uint32_t pos = h.off + (uint32_t)idx * 4u;\n")
+                .append("    uint32_t enc = (uint32_t)kn_hoist_data[pos]\n")
+                .append("            | ((uint32_t)kn_hoist_data[pos + 1u] << 8)\n")
+                .append("            | ((uint32_t)kn_hoist_data[pos + 2u] << 16)\n")
+                .append("            | ((uint32_t)kn_hoist_data[pos + 3u] << 24);\n")
+                .append("    uint64_t mk = kn_mk_enc ^ kn_u64_load(&kn_rt_key);\n")
+                .append("    uint32_t mask = (uint32_t)kn_sm64(mk ^ h.nonce ^ ((uint64_t)arr_id << 32) ^ (uint64_t)(uint32_t)idx);\n")
+                .append("    return (jint)kn_wb_xor32(enc, mask);\n")
+                .append("}\n")
+                .append(lk).append("jint kn_hoist_i8(JNIEnv *env, uint32_t arr_id, jint idx) {\n")
+                .append("    uint32_t len = (uint32_t)kn_hoist_len(arr_id);\n")
+                .append("    if ((uint32_t)idx >= len) {\n")
+                .append("        kn_throw_id(env, ").append(this.aioobeSlot).append("u, ").append(this.aioobeNameId).append("u, 0xFFFFFFFFu);\n")
+                .append("        return 0;\n")
+                .append("    }\n")
+                .append("    KnHoist h = kn_hoist_tbl[arr_id];\n")
+                .append("    uint32_t enc = (uint32_t)kn_hoist_data[h.off + (uint32_t)idx];\n")
+                .append("    uint64_t mk = kn_mk_enc ^ kn_u64_load(&kn_rt_key);\n")
+                .append("    uint32_t mask = (uint32_t)(kn_sm64(mk ^ h.nonce ^ ((uint64_t)arr_id << 32) ^ (uint64_t)(uint32_t)idx) & 0xFFu);\n")
+                .append("    uint32_t dec = kn_wb_xor32(enc, mask);\n")
+                .append("    return (jint)(jbyte)(dec & 0xFFu);\n")
                 .append("}\n")
                 .append("static void kn_meta_unload(JNIEnv *env) {\n")
                 .append("    for (uint32_t i = 0; i < KN_CC_LEN; i++) {\n")
@@ -417,6 +1408,148 @@ public final class NativeMetaPool {
                 .append("    for (uint32_t i = 0; i < KN_FC_LEN; i++) kn_ptr_swap(&kn_fc[i], NULL);\n")
                 .append("}\n\n");
 
+        return out.toString();
+    }
+
+    private String emitAntiDebugProbes(String lk) {
+        StringBuilder out = new StringBuilder(2048);
+        out.append("static uint32_t kn_probe_early(void) {\n")
+                .append("    uint32_t p = 0u;\n")
+                .append("#if KN_ANTI_DEBUG\n")
+                .append("#ifdef _WIN32\n")
+                .append("    if (IsDebuggerPresent()) p |= 1u;\n")
+                .append("    BOOL remote = FALSE;\n")
+                .append("    if (CheckRemoteDebuggerPresent(GetCurrentProcess(), &remote) && remote) p |= 2u;\n")
+                .append("#if defined(_M_X64) || defined(_M_AMD64) || defined(__x86_64__)\n")
+                .append("    uint64_t peb = 0ULL;\n")
+                .append("#ifdef _MSC_VER\n")
+                .append("    peb = __readgsqword(0x60);\n")
+                .append("#else\n")
+                .append("    __asm__ volatile(\"movq %%gs:0x60, %0\" : \"=r\"(peb));\n")
+                .append("#endif\n")
+                .append("    if (peb != 0ULL) {\n")
+                .append("        const uint8_t *pb = (const uint8_t *)(uintptr_t)peb;\n")
+                .append("        if (pb[0x02] != 0u) p |= 4u;\n")
+                .append("        uint32_t ntgf = 0u;\n")
+                .append("        memcpy(&ntgf, pb + 0xBC, sizeof(ntgf));\n")
+                .append("        if ((ntgf & 0x70u) != 0u) p |= 8u;\n")
+                .append("    }\n")
+                .append("#endif\n")
+                .append("#if defined(_M_X64) || defined(_M_AMD64) || defined(__x86_64__) || defined(_M_IX86) || defined(__i386__)\n")
+                .append("    CONTEXT ctx;\n")
+                .append("    memset(&ctx, 0, sizeof(ctx));\n")
+                .append("    ctx.ContextFlags = CONTEXT_DEBUG_REGISTERS;\n")
+                .append("    if (GetThreadContext(GetCurrentThread(), &ctx)) {\n")
+                .append("        if ((ctx.Dr0 | ctx.Dr1 | ctx.Dr2 | ctx.Dr3) != 0) p |= 16u;\n")
+                .append("    }\n")
+                .append("#endif\n")
+                .append("#elif defined(__APPLE__)\n")
+                .append("    int mib[4] = { CTL_KERN, KERN_PROC, KERN_PROC_PID, getpid() };\n")
+                .append("    struct kinfo_proc info;\n")
+                .append("    size_t sz = sizeof(info);\n")
+                .append("    memset(&info, 0, sizeof(info));\n")
+                .append("    if (sysctl(mib, 4, &info, &sz, NULL, 0) == 0 && (info.kp_proc.p_flag & P_TRACED) != 0) p |= 1u;\n")
+                .append("#endif\n")
+                .append("#endif\n")
+                .append("    return p;\n")
+                .append("}\n")
+                .append("static uint32_t kn_probe_full(void) {\n")
+                .append("    uint32_t p = kn_probe_early();\n")
+                .append("#if KN_ANTI_DEBUG\n")
+                .append("#ifdef _WIN32\n")
+                .append("    const uint32_t mods[4] = { ")
+                .append(this.adJdwpDllId).append("u, ")
+                .append(this.adInstrDllId).append("u, ")
+                .append(this.adFridaAgentId).append("u, ")
+                .append(this.adFridaGadgetId).append("u };\n")
+                .append("    for (int i = 0; i < 4; i++) {\n")
+                .append("        char mb[64]; size_t ml = 0;\n")
+                .append("        char *ms = kn_meta_dec(mods[i], mb, sizeof(mb), &ml);\n")
+                .append("        if (ms != NULL) {\n")
+                .append("            if (GetModuleHandleA(ms) != NULL) p |= (32u << i);\n")
+                .append("            kn_meta_free(ms, mb, ml);\n")
+                .append("        }\n")
+                .append("    }\n")
+                .append("#elif defined(__linux__)\n")
+                .append("    {\n")
+                .append("        char pb[64], tb[64]; size_t pl = 0, tl = 0;\n")
+                .append("        char *ps = kn_meta_dec(").append(this.adProcStatusId).append("u, pb, sizeof(pb), &pl);\n")
+                .append("        char *ts = kn_meta_dec(").append(this.adTracerPidId).append("u, tb, sizeof(tb), &tl);\n")
+                .append("        if (ps != NULL && ts != NULL) {\n")
+                .append("            FILE *f = fopen(ps, \"r\");\n")
+                .append("            if (f != NULL) {\n")
+                .append("                char line[256];\n")
+                .append("                while (fgets(line, sizeof(line), f) != NULL) {\n")
+                .append("                    if (strncmp(line, ts, tl) == 0) {\n")
+                .append("                        if (atoi(line + tl) > 0) p |= 1u;\n")
+                .append("                        break;\n")
+                .append("                    }\n")
+                .append("                }\n")
+                .append("                fclose(f);\n")
+                .append("            }\n")
+                .append("        }\n")
+                .append("        kn_meta_free(ps, pb, pl);\n")
+                .append("        kn_meta_free(ts, tb, tl);\n")
+                .append("    }\n")
+                .append("    {\n")
+                .append("        char mpb[64], s1b[64], s2b[64], s3b[64];\n")
+                .append("        size_t mpl = 0, s1l = 0, s2l = 0, s3l = 0;\n")
+                .append("        char *mps = kn_meta_dec(").append(this.adProcMapsId).append("u, mpb, sizeof(mpb), &mpl);\n")
+                .append("        char *s1 = kn_meta_dec(").append(this.adLibJdwpId).append("u, s1b, sizeof(s1b), &s1l);\n")
+                .append("        char *s2 = kn_meta_dec(").append(this.adLibInstrId).append("u, s2b, sizeof(s2b), &s2l);\n")
+                .append("        char *s3 = kn_meta_dec(").append(this.adFridaId).append("u, s3b, sizeof(s3b), &s3l);\n")
+                .append("        if (mps != NULL && s1 != NULL && s2 != NULL && s3 != NULL) {\n")
+                .append("            FILE *f = fopen(mps, \"r\");\n")
+                .append("            if (f != NULL) {\n")
+                .append("                char line[512];\n")
+                .append("                while (fgets(line, sizeof(line), f) != NULL) {\n")
+                .append("                    if (strstr(line, s1) != NULL || strstr(line, s2) != NULL || strstr(line, s3) != NULL) {\n")
+                .append("                        p |= 2u;\n")
+                .append("                        break;\n")
+                .append("                    }\n")
+                .append("                }\n")
+                .append("                fclose(f);\n")
+                .append("            }\n")
+                .append("        }\n")
+                .append("        kn_meta_free(mps, mpb, mpl);\n")
+                .append("        kn_meta_free(s1, s1b, s1l);\n")
+                .append("        kn_meta_free(s2, s2b, s2l);\n")
+                .append("        kn_meta_free(s3, s3b, s3l);\n")
+                .append("    }\n")
+                .append("#elif defined(__APPLE__)\n")
+                .append("    {\n")
+                .append("        char s1b[64], s2b[64], s3b[64];\n")
+                .append("        size_t s1l = 0, s2l = 0, s3l = 0;\n")
+                .append("        char *s1 = kn_meta_dec(").append(this.adLibJdwpId).append("u, s1b, sizeof(s1b), &s1l);\n")
+                .append("        char *s2 = kn_meta_dec(").append(this.adLibInstrId).append("u, s2b, sizeof(s2b), &s2l);\n")
+                .append("        char *s3 = kn_meta_dec(").append(this.adFridaId).append("u, s3b, sizeof(s3b), &s3l);\n")
+                .append("        if (s1 != NULL && s2 != NULL && s3 != NULL) {\n")
+                .append("            uint32_t cnt = _dyld_image_count();\n")
+                .append("            for (uint32_t i = 0; i < cnt; i++) {\n")
+                .append("                const char *img = _dyld_get_image_name(i);\n")
+                .append("                if (img != NULL && (strstr(img, s1) != NULL || strstr(img, s2) != NULL || strstr(img, s3) != NULL)) {\n")
+                .append("                    p |= 2u;\n")
+                .append("                    break;\n")
+                .append("                }\n")
+                .append("            }\n")
+                .append("        }\n")
+                .append("        kn_meta_free(s1, s1b, s1l);\n")
+                .append("        kn_meta_free(s2, s2b, s2l);\n")
+                .append("        kn_meta_free(s3, s3b, s3l);\n")
+                .append("    }\n")
+                .append("#endif\n")
+                .append("#endif\n")
+                .append("    return p;\n")
+                .append("}\n")
+                .append(lk).append("void kn_probe_checkpoint(void) {\n")
+                .append("#if KN_ANTI_DEBUG\n")
+                .append("    uint32_t t = ++kn_probe_tick;\n")
+                .append("    if ((t & 63u) == 0u) {\n")
+                .append("        uint32_t p = kn_probe_early();\n")
+                .append("        if (p != 0u) kn_poison_apply(p);\n")
+                .append("    }\n")
+                .append("#endif\n")
+                .append("}\n");
         return out.toString();
     }
 }

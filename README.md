@@ -9,7 +9,7 @@
     <a href="./LICENSE"><img src="https://img.shields.io/badge/license-MIT-lightgrey?style=flat-square" alt="License: MIT" /></a>
   </p>
   <p>
-    Compiles selected JVM methods into parallel C11 JNI translation units, builds stripped shared libraries via Zig, MSVC, Clang, or GCC, packs the LZMA2 payload into the JAR, and removes the original bytecode. Tested under <code>-Xcheck:jni</code> on JDK 17 and 21.
+    Compiles selected JVM methods into parallel C11 JNI translation units or an embedded per-build native register VM, builds stripped shared libraries with Zig, MSVC, Clang, or GCC, packs the encrypted LZMA2 payload into the JAR, and strips the original bytecode. Tested under <code>-Xcheck:jni</code> on JDK 17 and 21.
   </p>
   <p>
     <a href="https://github.com/Kxwie-Studios/kiwi-native/releases/latest">Releases</a> ·
@@ -21,12 +21,12 @@
 
 ## Features
 
-- **Bytecode-to-C JNI transpiler**: Translates JVM control flow, switches, Java 17+ `invokedynamic` (`StringConcatFactory` directly in C, plus `LambdaMetafactory`, Java `record` `ObjectMethods.bootstrap`, `ConstantDynamic`, and `Kiwi Guard` indys via same-class synthetic bridges), `MULTIANEWARRAY` multidimensional arrays, primitive/object arrays (`boolean[]`, `byte[]`, `< 0` `NegativeArraySizeException`), interned `LDC` strings, loop-safe JNI local-ref compaction (`kn_compact_frame`), field/method dispatch, exceptions (`try-catch-finally` with ordered type matching), `synchronized` monitors, and JVM-exact arithmetic (`INT_MIN / -1`, two's-complement wraparound, NaN/saturation float conversions, `IsSameObject` identity, and `null instanceof`).
-- **Lock-free atomic metadata pool & split runtime keys**: Packs all `FindClass`, `GetMethodID`, `GetFieldID`, `MULTIANEWARRAY`, and batched `JNINativeMethod` strings as SplitMix64-encrypted Modified UTF-8 (`kn_meta_dec` with volatile stack scrubbing and 3-share `JNI_OnLoad`-derived `kn_rt_key`), caches non-bootstrap classes via `NewWeakGlobalRef` with dead-weak eviction (and avoids globally caching unloadable non-bootstrap `jmethodID`/`jfieldID`), wraps non-local returns via `kn_pop_ret` before `PopLocalFrame`, and relocates the embedded loader package plus native loader method and payload path per build so multiple nativized JARs never collide on the same classpath.
-- **Native protection layers & `kiwi-llvm` chaining**: Runtime-keyed `-O2`-proof basic-block C control-flow flattening (`flowObf` via split `volatile kn_flow_mask`), `kn_rt_key`-coupled SplitMix64 UTF-16 string encryption with stack scrubbing (`stringObf`), bytecode-embedded fail-closed SHA-256 verification (`nativeIntegrity`), OS-level `JNI_OnLoad` anti-debug (`IsDebuggerPresent`/`CheckRemoteDebuggerPresent` on Windows, `TracerPid` on Linux, `P_TRACED` on macOS) + JDK 17+ `RuntimeMXBean` `-javaagent`/`-agentpath`/`-agentlib`/`-Xrunjdwp` blocking (`antiDebug`), and `--llvm-plugin=<path>` / `<llvmPlugin>` to pass `-fpass-plugin=<path>` (for chaining with [Kiwi LLVM](https://github.com/Kxwie-Studios/kiwi-llvm)).
-- **Parallel multi-TU compiler backend**: Auto-detects `zig cc` (cross-compiles all 6 targets with glibc `2.17` Linux floors via a portable `<stdint.h>` `jni_md.h` shim), MSVC `cl.exe` / `vcvars64.bat` (static `/MT` CRT, `/MP` parallel compilation, `/utf-8`, ARM64 `vswhere`), `clang`, or `gcc` (`-fvisibility=hidden` + stripped binaries), or pass `--compiler=<path>` / `KIWI_NATIVE_COMPILER`.
-- **Custom ClassLoader safe**: Binds `RegisterNatives` directly to the initializing `jclass`, keeping nativized JARs compatible with custom `URLClassLoader`s and plugin/mod loaders.
-- **Granular XML targeting**: Filter classes and methods via regex `<include>` / `<exclude>` rules and `<includeAnnotation>` / `<excludeAnnotation>`.
+- **Bytecode-to-C JNI transpiler**: Translates JVM control flow, switches, Java 17+ `invokedynamic` (`StringConcatFactory` directly in C, plus `LambdaMetafactory`, Java `record` `ObjectMethods.bootstrap`, `ConstantDynamic`, and Kiwi Guard indys via same-class synthetic bridges), `MULTIANEWARRAY`, primitive and object arrays (`boolean[]`, `byte[]`, `< 0` `NegativeArraySizeException`), interned `LDC` strings, loop-safe JNI local-ref compaction (`kn_compact_frame`), field and method dispatch, ordered `try-catch-finally` dispatch, `synchronized` monitors, and JVM-exact arithmetic (`INT_MIN / -1`, two's-complement wraparound, NaN/saturation float conversions, `IsSameObject` identity, and `null instanceof`).
+- **Constant synthesis, C-level MBA, and hoisted static arrays**: Replaces integer, long, float, and double immediates with runtime quadratic-polynomial synthesis over `kn_rt_shares[64]` (`constObf`), lowers integer/long arithmetic, bitwise operations, and comparisons to depth-2 linear and quadratic MBA (`mbaObf`) pinned by cross-compiler opaque barriers, and hoists private read-only `static final int[]`/`byte[]` tables out of JVM classes into encrypted native `.rdata` (`hoistArrays`).
+- **Coupled nonlinear flow flattening and embedded register VM**: Protects C control flow with a rolling-key `(_st, _rk)` state machine, branchless conditional state transitions, XOR-masked computed-goto dispatch on GCC/Clang/Zig, and multi-hub switch dispatch with decoys on MSVC (`flowObf`). Optional `<vmObf>true</vmObf>` (or `<vmInclude>` / `@KiwiNativeVm`) compiles eligible methods into a per-build randomized register VM with aliased opcodes, fused superinstructions, rolling-PC bytecode encryption, and relative-offset handler dispatch.
+- **Single-bootstrap native loader and multi-factor keys**: Exports only `JNI_OnLoad`, `JNI_OnUnload`, and one randomized bootstrap entry on the relocated `KiwiNativeLoader` class (zero per-class `Java_*_$kn_*` exports). Derives `kn_rt_key`, `kn_flow_mask`, and `kn_rt_shares` from a `.rdata` self-checksum plus a loader class bytecode handshake, encrypts both the LZMA2 archive and layout table with SplitMix64-CTR, verifies SHA-256 digests (`nativeIntegrity`), and folds distributed debugger/agent probes silently into runtime keys (`antiDebug`).
+- **Multi-TU compiler backend and `kiwi-llvm` integration**: Auto-detects `zig cc` (6-target cross-compilation with glibc `2.17` Linux floors via a portable `<stdint.h>` `jni_md.h` shim), MSVC `cl.exe` / `vcvars64.bat` (static `/MT`, `/MP`, `/utf-8`, ARM64 `vswhere`), `clang`, or `gcc` (`-fvisibility=hidden` + stripped binaries). Supply `--llvm-plugin=<path>` (with optional `--llvm-preset`, `--llvm-passes`, `--llvm-seed`) to annotate generated native functions and pipe them through [Kiwi LLVM](https://github.com/Kxwie-Studios/kiwi-llvm).
+- **Custom ClassLoader safe**: Binds `RegisterNatives` to the initializing `jclass` and caches non-bootstrap classes via `NewWeakGlobalRef` with dead-weak eviction, keeping nativized JARs safe inside custom `URLClassLoader`s and plugin loaders.
 
 ## Requirements
 
@@ -43,19 +43,19 @@
 .\mvnw.cmd package
 ```
 
-This runs the unit and end-to-end native compilation/execution test suite under `-Xcheck:jni` and outputs `target/kiwi-native-1.5.0.jar`.
+This runs the unit and end-to-end native compilation and execution test suite and outputs `target/kiwi-native-2.0.0.jar`.
 
 ## Usage
 
 ```bash
 # Quick zero-config mode (targets current host platform with full protections)
-java -jar kiwi-native-1.5.0.jar input.jar output.jar
+java -jar kiwi-native-2.0.0.jar input.jar output.jar
 
-# With custom XML configuration (and optional Clang/Zig LLVM obfuscation pass plugin)
-java -jar kiwi-native-1.5.0.jar input.jar output.jar config.xml [--compiler=<path>] [--llvm-plugin=<path>] [-debug]
+# With custom XML configuration and optional flags
+java -jar kiwi-native-2.0.0.jar input.jar output.jar config.xml [--compiler=<path>] [--llvm-plugin=<path>] [--llvm-preset=<name>] [--llvm-passes=<list>] [--llvm-seed=<val>] [--vm-obf] [-debug]
 
 # Generate a starter config.xml for the current host platform
-java -jar kiwi-native-1.5.0.jar --init [config.xml]
+java -jar kiwi-native-2.0.0.jar --init [config.xml]
 ```
 
 ### Configuration (`config.xml`)
@@ -65,6 +65,10 @@ java -jar kiwi-native-1.5.0.jar --init [config.xml]
     <options>
         <stringObf>true</stringObf>
         <flowObf>true</flowObf>
+        <constObf>true</constObf>
+        <mbaObf>true</mbaObf>
+        <hoistArrays>true</hoistArrays>
+        <vmObf>false</vmObf>
         <nativeIntegrity>true</nativeIntegrity>
         <antiDebug>true</antiDebug>
         <fastCompile>false</fastCompile>
