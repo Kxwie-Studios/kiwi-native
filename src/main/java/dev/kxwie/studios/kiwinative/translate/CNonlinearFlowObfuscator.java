@@ -296,7 +296,7 @@ public final class CNonlinearFlowObfuscator {
         out.append("        uint32_t _idx = _dv & 0xFFFFu;\n");
         out.append("        if (_idx >= ").append(n).append("u) { ").append(popDefaultReturn).append(" }\n");
         out.append("        uintptr_t _off = _jt[_idx] ^ (uintptr_t)kn_bar32(_jk[_idx] ^ kn_flow_mask);\n");
-        out.append("        __extension__ goto *(const void *)(_jbase + _off);\n");
+        out.append("        goto *(const void *)(_jbase + _off);\n");
         out.append("    }\n");
         for (int i = 0; i < n; i++) {
             out.append("    L_kn_b").append(i).append(": {\n");
