@@ -392,18 +392,22 @@ public final class NativeCompiler {
         }
         validateLlvmCompatibility(options);
         cmd.add("-fpass-plugin=" + options.llvmPlugin().toAbsolutePath().normalize());
-        if (options.llvmPreset() != null) {
-            cmd.add("-mllvm");
-            cmd.add("-kiwi-preset=" + options.llvmPreset());
+    }
+
+    public Map<String, String> previewCompileEnv(Options options) {
+        Map<String, String> env = new java.util.LinkedHashMap<>();
+        if (options != null && options.llvmPlugin() != null) {
+            if (options.llvmPreset() != null) {
+                env.put("KIWI_LLVM_PRESET", options.llvmPreset());
+            }
+            if (options.llvmPasses() != null) {
+                env.put("KIWI_LLVM_PASSES", options.llvmPasses());
+            }
+            if (options.llvmSeed() != null) {
+                env.put("KIWI_LLVM_SEED", options.llvmSeed());
+            }
         }
-        if (options.llvmPasses() != null) {
-            cmd.add("-mllvm");
-            cmd.add("-kiwi-passes=" + options.llvmPasses());
-        }
-        if (options.llvmSeed() != null) {
-            cmd.add("-mllvm");
-            cmd.add("-kiwi-seed=" + options.llvmSeed());
-        }
+        return env;
     }
 
     public List<String> previewCompileCommand(

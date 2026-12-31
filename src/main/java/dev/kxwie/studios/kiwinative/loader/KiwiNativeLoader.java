@@ -268,7 +268,7 @@ public final class KiwiNativeLoader extends InputStream {
         byte[] raw = new byte[encoded.length()];
         for (int i = 0; i < encoded.length(); i++) {
             int c = encoded.charAt(i) - 0x0100;
-            int mask = (int) (SplitMixStream.mix64(key + (long) i * 0x9E3779B97F4A7C15L) & 0xFFL);
+            int mask = (int) (SplitMixStream.mix64(key + (long) i * SplitMixStream.streamWeyl()) & 0xFFL);
             raw[i] = (byte) ((c ^ mask) & 0xFF);
         }
         return new String(raw, StandardCharsets.UTF_8);

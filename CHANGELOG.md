@@ -1,5 +1,16 @@
 # Changelog
 
+## v2.2.0
+
+### Changed
+- **2-share S-box SPN opaque predicates (`NativeMetaPool`)**: Replaced degree-3 Rivest polynomial `kn_bij32` / `kn_bij32_twin` predicates with a 2-round 2-share 256-byte S-box SPN bijection (`kn_bij_spn32`) backed by `kn_sbox_s0`/`kn_sbox_s1` so Z3 bitvector solvers cannot collapse native opaque guards statically.
+- **Per-build SplitMix stream constants (`SplitMixStream`, `KiwiNativeLoader`, `LoaderResources`, `Rewriter`)**: Replaced fixed SplitMix64 golden-ratio and multiplier literals in the loader stream cipher with per-build bytecode-patched random constants.
+
+### Fixed
+- **Clang `kiwi-llvm` plugin invocation (`NativeCompiler`)**: Removed invalid `-mllvm -kiwi-preset/-kiwi-passes/-kiwi-seed` flags when forwarding `--llvm-plugin` and passed `KIWI_LLVM_PRESET`, `KIWI_LLVM_PASSES`, and `KIWI_LLVM_SEED` strictly through the compiler environment, fixing end-to-end `jni_vm_llvm` builds on Clang 23.
+- **Plaintext string field scrubbing (`ClassNativizer`)**: Scrubs `private static final String` `ConstantValue` attributes from nativized classes when `stringObf` is active and no remaining Java bytecode reads the field, dropping plaintext secret leaks in output JARs to zero.
+- **64-bit native registration loop indexing (`Rewriter`)**: Widened the bootstrap `kn_fn_rel` registration loop index to `size_t` to avoid redundant 32-bit wrap checks in generated code.
+
 ## v2.1.0
 
 ### Added

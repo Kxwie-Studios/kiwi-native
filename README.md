@@ -43,19 +43,19 @@
 .\mvnw.cmd package
 ```
 
-This runs the unit and end-to-end native compilation and execution test suite and outputs `target/kiwi-native-2.1.0.jar`.
+This runs the unit and end-to-end native compilation and execution test suite and outputs `target/kiwi-native-2.2.0.jar`.
 
 ## Usage
 
 ```bash
 # Quick zero-config mode (targets current host platform with full protections)
-java -jar kiwi-native-2.1.0.jar input.jar output.jar
+java -jar kiwi-native-2.2.0.jar input.jar output.jar
 
 # With custom XML configuration and optional flags
-java -jar kiwi-native-2.1.0.jar input.jar output.jar config.xml [--compiler=<path>] [--llvm-plugin=<path>] [--llvm-preset=<name>] [--llvm-passes=<list>] [--llvm-seed=<val>] [--vm-obf] [-debug]
+java -jar kiwi-native-2.2.0.jar input.jar output.jar config.xml [--compiler=<path>] [--llvm-plugin=<path>] [--llvm-preset=<name>] [--llvm-passes=<list>] [--llvm-seed=<val>] [--vm-obf] [-debug]
 
 # Generate a starter config.xml for the current host platform
-java -jar kiwi-native-2.1.0.jar --init [config.xml]
+java -jar kiwi-native-2.2.0.jar --init [config.xml]
 ```
 
 ### Configuration (`config.xml`)

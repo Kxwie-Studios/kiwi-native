@@ -214,6 +214,9 @@ public final class Rewriter {
         long layoutKey0 = meta.nextKey();
         long layoutKey1 = meta.nextKey();
         long bootToken = meta.nextKey() | 1L;
+        long streamWeyl = meta.nextKey() | 1L;
+        long streamMul1 = meta.nextKey() | 1L;
+        long streamMul2 = meta.nextKey() | 1L;
 
         LoaderResources.PreparedCore preparedCore = LoaderResources.prepareCore(
                 embeddedFlags,
@@ -225,7 +228,10 @@ public final class Rewriter {
                 payloadNonce,
                 layoutKey0,
                 layoutKey1,
-                bootToken
+                bootToken,
+                streamWeyl,
+                streamMul1,
+                streamMul2
         );
         long expectedLoaderHash = meta.hashBytesWithPool(preparedCore.loaderClassBytes);
 
@@ -273,13 +279,19 @@ public final class Rewriter {
 
         byte[] rawConcat = concat(libraries);
         byte[] compressed = compress(rawConcat);
-        byte[] encryptedPayload = LoaderResources.encryptPayload(compressed, payloadKey0, payloadKey1, payloadNonce);
+        byte[] encryptedPayload = LoaderResources.encryptPayload(
+                compressed, payloadKey0, payloadKey1, payloadNonce,
+                streamWeyl, streamMul1, streamMul2
+        );
         Log.info(String.format(Locale.US, "Compressed & encrypted native payload: %s -> %s (%.1f%%)",
                 kib(rawConcat.length), kib(encryptedPayload.length),
                 (100.0 * encryptedPayload.length) / Math.max(1, rawConcat.length)));
 
         entries.putAll(preparedCore.classes);
-        entries.putAll(LoaderResources.buildLayout(layout.toString(), layoutKey0, layoutKey1, loaderPackagePrefix));
+        entries.putAll(LoaderResources.buildLayout(
+                layout.toString(), layoutKey0, layoutKey1, loaderPackagePrefix,
+                streamWeyl, streamMul1, streamMul2
+        ));
 
         repackage(output, entries, payloadEntryPath, encryptedPayload, manifest);
         return new RewriteSummary(
@@ -950,8 +962,10 @@ public final class Rewriter {
                 .append("            if (fns == NULL) return;\n")
                 .append("            uintptr_t anchor = kn_fn_addr((kn_generic_fn)kn_fn_anchor);\n")
                 .append("            const uint64_t salt = 0x").append(Long.toHexString(hs.fnTblSalt)).append("ULL;\n")
-                .append("            for (uint32_t i = 0; i < cnt; i++) {\n")
-                .append("                uint32_t fidx = st + i;\n")
+                .append("            size_t n = (size_t)cnt;\n")
+                .append("            size_t base = (size_t)st;\n")
+                .append("            for (size_t i = 0; i < n; i++) {\n")
+                .append("                size_t fidx = base + i;\n")
                 .append("                uintptr_t mask = (uintptr_t)kn_sm64(rt ^ ((uint64_t)fidx * 0x").append(idxMulHex).append("ULL) ^ salt);\n")
                 .append("                uintptr_t faddr = anchor + (((uintptr_t)kn_fn_rel[fidx]) ^ mask);\n")
                 .append("                fns[i] = kn_addr_ptr(faddr);\n")

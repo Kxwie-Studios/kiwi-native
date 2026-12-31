@@ -22,7 +22,11 @@ import org.objectweb.asm.tree.MethodNode;
 public final class LoaderResources {
     private static final String PREFIX = "dev/kxwie/studios/kiwinative/loader/";
     private static final String LOADER_CLASS = PREFIX + "KiwiNativeLoader.class";
+    private static final String STREAM_CLASS = PREFIX + "SplitMixStream.class";
     private static final String LAYOUT_CLASS = PREFIX + "KnLayout.class";
+    private static final long DEFAULT_STREAM_WEYL = 0x6B43A9B5D27F1E3DL;
+    private static final long DEFAULT_STREAM_MUL1 = 0xC49F3B27E15A8D63L;
+    private static final long DEFAULT_STREAM_MUL2 = 0x8E71D4A92C6B5F17L;
 
     private static final String[] CORE_CLASSES = {
         "BitTreeDecoder",
@@ -93,6 +97,28 @@ public final class LoaderResources {
             long layoutKey1,
             long bootToken
     ) throws IOException {
+        return prepareCore(
+                embeddedFlags, payloadEntryPath, targetPrefix, bootMethodName,
+                payloadKey0, payloadKey1, payloadNonce, layoutKey0, layoutKey1, bootToken,
+                DEFAULT_STREAM_WEYL, DEFAULT_STREAM_MUL1, DEFAULT_STREAM_MUL2
+        );
+    }
+
+    public static PreparedCore prepareCore(
+            int embeddedFlags,
+            String payloadEntryPath,
+            String targetPrefix,
+            String bootMethodName,
+            long payloadKey0,
+            long payloadKey1,
+            long payloadNonce,
+            long layoutKey0,
+            long layoutKey1,
+            long bootToken,
+            long streamWeyl,
+            long streamMul1,
+            long streamMul2
+    ) throws IOException {
         String normalizedPrefix = normalizePrefix(targetPrefix);
         SimpleRemapper remapper = createRemapper(normalizedPrefix);
         Map<String, byte[]> resources = new LinkedHashMap<>();
@@ -117,6 +143,8 @@ public final class LoaderResources {
                         layoutKey1,
                         bootToken
                 );
+            } else if (STREAM_CLASS.equals(srcPath)) {
+                raw = patchStreamBytecode(raw, streamWeyl, streamMul1, streamMul2);
             }
             if (remapper != null) {
                 raw = remap(raw, remapper);
@@ -132,9 +160,19 @@ public final class LoaderResources {
     public static Map<String, byte[]> buildLayout(
             String plainLayout, long layoutKey0, long layoutKey1, String targetPrefix
     ) throws IOException {
+        return buildLayout(
+                plainLayout, layoutKey0, layoutKey1, targetPrefix,
+                DEFAULT_STREAM_WEYL, DEFAULT_STREAM_MUL1, DEFAULT_STREAM_MUL2
+        );
+    }
+
+    public static Map<String, byte[]> buildLayout(
+            String plainLayout, long layoutKey0, long layoutKey1, String targetPrefix,
+            long streamWeyl, long streamMul1, long streamMul2
+    ) throws IOException {
         String normalizedPrefix = normalizePrefix(targetPrefix);
         SimpleRemapper remapper = createRemapper(normalizedPrefix);
-        String encrypted = encryptLayout(plainLayout, layoutKey0, layoutKey1);
+        String encrypted = encryptLayout(plainLayout, layoutKey0, layoutKey1, streamWeyl, streamMul1, streamMul2);
         byte[] raw = patchLayoutBytecode(readResource(LAYOUT_CLASS), encrypted);
         if (remapper != null) {
             raw = remap(raw, remapper);
@@ -145,6 +183,16 @@ public final class LoaderResources {
     }
 
     public static byte[] encryptPayload(byte[] compressed, long k0, long k1, long nonce) {
+        return encryptPayload(
+                compressed, k0, k1, nonce,
+                DEFAULT_STREAM_WEYL, DEFAULT_STREAM_MUL1, DEFAULT_STREAM_MUL2
+        );
+    }
+
+    public static byte[] encryptPayload(
+            byte[] compressed, long k0, long k1, long nonce,
+            long streamWeyl, long streamMul1, long streamMul2
+    ) {
         byte[] out = new byte[compressed.length];
         long seed = (k0 ^ k1) + nonce;
         long cachedBlk = -1L;
@@ -153,7 +201,7 @@ public final class LoaderResources {
             long blk = ((long) i) >>> 3;
             if (blk != cachedBlk) {
                 cachedBlk = blk;
-                cachedWord = loaderMix64(seed + blk * 0x9E3779B97F4A7C15L);
+                cachedWord = loaderMix64(seed + blk * streamWeyl, streamWeyl, streamMul1, streamMul2);
             }
             int kb = (int) ((cachedWord >>> ((i & 7) << 3)) & 0xFFL);
             out[i] = (byte) ((compressed[i] & 0xFF) ^ kb);
@@ -162,22 +210,49 @@ public final class LoaderResources {
     }
 
     public static String encryptLayout(String plainLayout, long layoutKey0, long layoutKey1) {
+        return encryptLayout(
+                plainLayout, layoutKey0, layoutKey1,
+                DEFAULT_STREAM_WEYL, DEFAULT_STREAM_MUL1, DEFAULT_STREAM_MUL2
+        );
+    }
+
+    public static String encryptLayout(
+            String plainLayout, long layoutKey0, long layoutKey1,
+            long streamWeyl, long streamMul1, long streamMul2
+    ) {
         byte[] raw = plainLayout.getBytes(StandardCharsets.UTF_8);
         long key = layoutKey0 ^ layoutKey1;
         char[] chars = new char[raw.length];
         for (int i = 0; i < raw.length; i++) {
-            int mask = (int) (loaderMix64(key + (long) i * 0x9E3779B97F4A7C15L) & 0xFFL);
+            int mask = (int) (loaderMix64(key + (long) i * streamWeyl, streamWeyl, streamMul1, streamMul2) & 0xFFL);
             int enc = ((raw[i] & 0xFF) ^ mask) & 0xFF;
             chars[i] = (char) (0x0100 + enc);
         }
         return new String(chars);
     }
 
-    private static long loaderMix64(long x) {
-        x += 0x9E3779B97F4A7C15L;
-        x = (x ^ (x >>> 30)) * 0xBF58476D1CE4E5B9L;
-        x = (x ^ (x >>> 27)) * 0x94D049BB133111EBL;
+    private static long loaderMix64(long x, long weyl, long mul1, long mul2) {
+        x += weyl;
+        x = (x ^ (x >>> 30)) * mul1;
+        x = (x ^ (x >>> 27)) * mul2;
         return x ^ (x >>> 31);
+    }
+
+    private static byte[] patchStreamBytecode(byte[] raw, long streamWeyl, long streamMul1, long streamMul2) {
+        ClassNode cn = new ClassNode();
+        new ClassReader(raw).accept(cn, 0);
+        for (MethodNode mn : cn.methods) {
+            if ("streamWeyl".equals(mn.name) && "()J".equals(mn.desc)) {
+                replaceBody(mn, new LdcInsnNode(streamWeyl), Opcodes.LRETURN);
+            } else if ("streamMul1".equals(mn.name) && "()J".equals(mn.desc)) {
+                replaceBody(mn, new LdcInsnNode(streamMul1), Opcodes.LRETURN);
+            } else if ("streamMul2".equals(mn.name) && "()J".equals(mn.desc)) {
+                replaceBody(mn, new LdcInsnNode(streamMul2), Opcodes.LRETURN);
+            }
+        }
+        ClassWriter cw = new ClassWriter(ClassWriter.COMPUTE_MAXS);
+        cn.accept(cw);
+        return cw.toByteArray();
     }
 
     private static String normalizePrefix(String targetPrefix) {

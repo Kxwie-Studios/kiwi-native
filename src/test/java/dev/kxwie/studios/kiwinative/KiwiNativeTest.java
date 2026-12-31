@@ -779,9 +779,11 @@ class KiwiNativeTest {
                 List.of(tmp)
         );
         assertTrue(cmd.stream().anyMatch(a -> a.startsWith("-fpass-plugin=")), "Clang command must include -fpass-plugin: " + cmd);
-        assertTrue(cmd.contains("-kiwi-preset=hardened"), "Missing -kiwi-preset flag: " + cmd);
-        assertTrue(cmd.contains("-kiwi-passes=mba,cff"), "Missing -kiwi-passes flag: " + cmd);
-        assertTrue(cmd.contains("-kiwi-seed=999"), "Missing -kiwi-seed flag: " + cmd);
+        assertFalse(cmd.stream().anyMatch(a -> a.contains("-kiwi-preset")), "Must not pass unsupported -mllvm -kiwi-preset flag: " + cmd);
+        Map<String, String> llvmEnv = clang.previewCompileEnv(llvmOpts);
+        assertEquals("hardened", llvmEnv.get("KIWI_LLVM_PRESET"));
+        assertEquals("mba,cff", llvmEnv.get("KIWI_LLVM_PASSES"));
+        assertEquals("999", llvmEnv.get("KIWI_LLVM_SEED"));
 
         NativeCompiler msvc = new NativeCompiler(NativeCompiler.Kind.MSVC_VCVARS, Path.of("vcvars64.bat"));
         IllegalStateException msvcErr = assertThrows(
@@ -1043,8 +1045,15 @@ class KiwiNativeTest {
         long k0 = extractStaticLong(cn, "payloadKey0");
         long k1 = extractStaticLong(cn, "payloadKey1");
         long nonce = extractStaticLong(cn, "payloadNonce");
+        String streamPath = loaderClassPath.replace("KiwiNativeLoader.class", "SplitMixStream.class");
+        byte[] streamBytes = readJarEntry(jarPath, streamPath);
+        ClassNode scn = new ClassNode();
+        new ClassReader(streamBytes).accept(scn, 0);
+        long weyl = extractStaticLong(scn, "streamWeyl");
+        long mul1 = extractStaticLong(scn, "streamMul1");
+        long mul2 = extractStaticLong(scn, "streamMul2");
         byte[] enc = readJarEntry(jarPath, payloadEntryPath);
-        byte[] lzma = LoaderResources.encryptPayload(enc, k0, k1, nonce);
+        byte[] lzma = LoaderResources.encryptPayload(enc, k0, k1, nonce, weyl, mul1, mul2);
         try (var dec = new org.tukaani.xz.LZMA2InputStream(new ByteArrayInputStream(lzma), 0x800000)) {
             return dec.readAllBytes();
         }

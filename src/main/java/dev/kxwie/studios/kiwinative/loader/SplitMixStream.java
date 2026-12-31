@@ -16,10 +16,22 @@ final class SplitMixStream extends InputStream {
         this.seed = (k0 ^ k1) + nonce;
     }
 
+    static long streamWeyl() {
+        return 0x6B43A9B5D27F1E3DL;
+    }
+
+    static long streamMul1() {
+        return 0xC49F3B27E15A8D63L;
+    }
+
+    static long streamMul2() {
+        return 0x8E71D4A92C6B5F17L;
+    }
+
     static long mix64(long x) {
-        x += 0x9E3779B97F4A7C15L;
-        x = (x ^ (x >>> 30)) * 0xBF58476D1CE4E5B9L;
-        x = (x ^ (x >>> 27)) * 0x94D049BB133111EBL;
+        x += streamWeyl();
+        x = (x ^ (x >>> 30)) * streamMul1();
+        x = (x ^ (x >>> 27)) * streamMul2();
         return x ^ (x >>> 31);
     }
 
@@ -27,7 +39,7 @@ final class SplitMixStream extends InputStream {
         long blk = offset >>> 3;
         if (blk != this.cachedBlk) {
             this.cachedBlk = blk;
-            this.cachedWord = mix64(this.seed + blk * 0x9E3779B97F4A7C15L);
+            this.cachedWord = mix64(this.seed + blk * streamWeyl());
         }
         return (int) ((this.cachedWord >>> (((int) (offset & 7L)) << 3)) & 0xFFL);
     }

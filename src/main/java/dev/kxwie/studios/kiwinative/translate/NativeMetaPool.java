@@ -89,12 +89,13 @@ public final class NativeMetaPool {
     private final int bijS1;
     private final int bijA0Enc;
     private final int bijA1;
-    private final int bijA2;
-    private final int bijA3;
     private final int bijB0Enc;
-    private final int bijB1;
-    private final int bijB2;
-    private final int bijB3;
+    private final int bijM1;
+    private final int bijK1;
+    private final int bijSh1;
+    private final int bijM2;
+    private final int bijK2;
+    private final int bijSh2;
     private final int signMaskSlot;
     private final int signMaskEnc;
     private final int wbShareSlot;
@@ -198,17 +199,16 @@ public final class NativeMetaPool {
 
         int a0 = this.rng.nextInt();
         this.bijA1 = randomOdd32(this.rng);
-        this.bijA2 = (this.rng.nextInt() & ~1) | 2;
-        this.bijA3 = (this.rng.nextInt() & ~3) | 4;
         int d = randomOdd32(this.rng);
-        int d2 = d * d;
-        int d3 = d2 * d;
-        int b0 = a0 + this.bijA1 * d + this.bijA2 * d2 + this.bijA3 * d3;
-        this.bijB1 = this.bijA1 + 2 * this.bijA2 * d + 3 * this.bijA3 * d2;
-        this.bijB2 = this.bijA2 + 3 * this.bijA3 * d;
-        this.bijB3 = this.bijA3;
+        int b0 = a0 + this.bijA1 * d;
         this.bijA0Enc = a0 - (int) this.expectedShares[this.bijS0];
         this.bijB0Enc = b0 + (int) this.expectedShares[this.bijS1];
+        this.bijM1 = randomOdd32(this.rng);
+        this.bijK1 = this.rng.nextInt() | 1;
+        this.bijSh1 = 7 + this.rng.nextInt(9);
+        this.bijM2 = randomOdd32(this.rng);
+        this.bijK2 = this.rng.nextInt() | 1;
+        this.bijSh2 = 9 + this.rng.nextInt(9);
 
         this.signMaskSlot = this.rng.nextInt(64);
         this.signMaskEnc = ((int) this.expectedShares[this.signMaskSlot]) ^ 0x80000000;
@@ -910,25 +910,35 @@ public final class NativeMetaPool {
                 .append("    uint64_t k2 = kn_rt_shares[").append(this.poly64S2).append("] & ~1ULL;\n")
                 .append("    return k0 + x * (k1 + x * k2);\n")
                 .append("}\n")
+                .append("static inline uint32_t kn_bij_spn32(uint32_t v) {\n")
+                .append("    v = kn_bar32(v) * ").append(Integer.toUnsignedString(this.bijM1))
+                .append("u + ").append(Integer.toUnsignedString(this.bijK1)).append("u;\n")
+                .append("    uint32_t i0 = v & 0xFFu, i2 = (v >> 16) & 0xFFu;\n")
+                .append("    uint32_t s0 = (uint32_t)(uint8_t)(kn_sbox_s0[i0] ^ kn_sbox_s1[i0]);\n")
+                .append("    uint32_t s2 = (uint32_t)(uint8_t)(kn_sbox_s0[i2] ^ kn_sbox_s1[i2]);\n")
+                .append("    v = (v & 0xFF00FF00u) | s0 | (s2 << 16);\n")
+                .append("    v = kn_bar32(v ^ (v >> ").append(this.bijSh1).append("u));\n")
+                .append("    v = v * ").append(Integer.toUnsignedString(this.bijM2))
+                .append("u + ").append(Integer.toUnsignedString(this.bijK2)).append("u;\n")
+                .append("    uint32_t i1 = (v >> 8) & 0xFFu, i3 = (v >> 24) & 0xFFu;\n")
+                .append("    uint32_t s1 = (uint32_t)(uint8_t)(kn_sbox_s0[i1] ^ kn_sbox_s1[i1]);\n")
+                .append("    uint32_t s3 = (uint32_t)(uint8_t)(kn_sbox_s0[i3] ^ kn_sbox_s1[i3]);\n")
+                .append("    v = (v & 0x00FF00FFu) | (s1 << 8) | (s3 << 24);\n")
+                .append("    return kn_bar32(v ^ (v >> ").append(this.bijSh2).append("u));\n")
+                .append("}\n")
                 .append("static inline uint32_t kn_bij32(uint32_t x) {\n")
                 .append("    uint32_t bx = kn_bar32(x);\n")
-                .append("    uint32_t k0 = ").append(Integer.toUnsignedString(this.bijA0Enc))
+                .append("    uint32_t a0 = ").append(Integer.toUnsignedString(this.bijA0Enc))
                 .append("u + (uint32_t)kn_rt_shares[").append(this.bijS0).append("];\n")
-                .append("    return kn_bar32(((").append(Integer.toUnsignedString(this.bijA3))
-                .append("u * bx + ").append(Integer.toUnsignedString(this.bijA2))
-                .append("u) * bx + ").append(Integer.toUnsignedString(this.bijA1))
-                .append("u) * bx + k0);\n")
+                .append("    return kn_bij_spn32(bx * ").append(Integer.toUnsignedString(this.bijA1))
+                .append("u + a0);\n")
                 .append("}\n")
                 .append("static inline uint32_t kn_bij32_twin(uint32_t x) {\n")
                 .append("    uint32_t bx = kn_bar32(x);\n")
-                .append("    uint32_t bx2 = bx * bx;\n")
-                .append("    uint32_t s = (uint32_t)kn_rt_shares[").append(this.bijS1).append("];\n")
-                .append("    uint32_t v = (").append(Integer.toUnsignedString(this.bijB0Enc))
-                .append("u + ").append(Integer.toUnsignedString(this.bijB1))
-                .append("u * bx + ").append(Integer.toUnsignedString(this.bijB2))
-                .append("u * bx2 + ").append(Integer.toUnsignedString(this.bijB3))
-                .append("u * (bx2 * bx)) - s;\n")
-                .append("    return kn_bar32(v);\n")
+                .append("    uint32_t b0 = ").append(Integer.toUnsignedString(this.bijB0Enc))
+                .append("u - (uint32_t)kn_rt_shares[").append(this.bijS1).append("];\n")
+                .append("    return kn_bij_spn32(bx * ").append(Integer.toUnsignedString(this.bijA1))
+                .append("u + b0);\n")
                 .append("}\n")
                 .append("static inline uint32_t kn_step_state(uint32_t st, uint32_t rk, uint32_t delta) {\n")
                 .append("    uint32_t mix = kn_bar32((st * ").append(Integer.toUnsignedString(this.stepMul1))

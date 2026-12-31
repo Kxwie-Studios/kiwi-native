@@ -13,7 +13,10 @@ import org.objectweb.asm.ClassWriter;
 import org.objectweb.asm.ConstantDynamic;
 import org.objectweb.asm.Opcodes;
 import org.objectweb.asm.Type;
+import org.objectweb.asm.tree.AbstractInsnNode;
 import org.objectweb.asm.tree.ClassNode;
+import org.objectweb.asm.tree.FieldInsnNode;
+import org.objectweb.asm.tree.FieldNode;
 import org.objectweb.asm.tree.InsnList;
 import org.objectweb.asm.tree.InsnNode;
 import org.objectweb.asm.tree.InvokeDynamicInsnNode;
@@ -222,6 +225,34 @@ public final class ClassNativizer {
         }
 
         node.methods.addAll(generatedBridges);
+
+        if (opts.isStringObfuscationEnabled() && node.fields != null && !node.fields.isEmpty()) {
+            java.util.Set<String> readByRemaining = new java.util.HashSet<>();
+            for (MethodNode mn : node.methods) {
+                if ((mn.access & Opcodes.ACC_NATIVE) != 0 || mn.instructions == null) {
+                    continue;
+                }
+                for (AbstractInsnNode insn : mn.instructions) {
+                    if (insn instanceof FieldInsnNode fi && node.name.equals(fi.owner)) {
+                        readByRemaining.add(fi.name + ":" + fi.desc);
+                    }
+                }
+            }
+            for (FieldNode fn : node.fields) {
+                int req = Opcodes.ACC_PRIVATE | Opcodes.ACC_STATIC | Opcodes.ACC_FINAL;
+                if ((fn.access & req) == req
+                        && "Ljava/lang/String;".equals(fn.desc)
+                        && fn.value instanceof String) {
+                    String fKey = fn.name + ":" + fn.desc;
+                    String extKey = node.name + "." + fn.name + ":" + fn.desc;
+                    boolean extRef = externallyReferencedFields != null
+                            && externallyReferencedFields.contains(extKey);
+                    if (!readByRemaining.contains(fKey) && !extRef) {
+                        fn.value = null;
+                    }
+                }
+            }
+        }
 
         MethodNode clinit = null;
         for (MethodNode method : node.methods) {
