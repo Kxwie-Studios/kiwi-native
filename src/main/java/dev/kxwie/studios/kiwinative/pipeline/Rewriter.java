@@ -53,6 +53,9 @@ public final class Rewriter {
         public final String payloadEntryPath;
         public final String bootMethodName;
         public final String loaderClassPath;
+        public final String bindMethodName;
+        public final String flagsMethodName;
+        public final byte[] rawNativeConcat;
 
         RewriteSummary(
                 int nativizedClasses,
@@ -63,7 +66,10 @@ public final class Rewriter {
                 int compressedPayloadBytes,
                 String payloadEntryPath,
                 String bootMethodName,
-                String loaderClassPath
+                String loaderClassPath,
+                String bindMethodName,
+                String flagsMethodName,
+                byte[] rawNativeConcat
         ) {
             this.nativizedClasses = nativizedClasses;
             this.nativizedMethods = nativizedMethods;
@@ -74,6 +80,9 @@ public final class Rewriter {
             this.payloadEntryPath = payloadEntryPath;
             this.bootMethodName = bootMethodName;
             this.loaderClassPath = loaderClassPath;
+            this.bindMethodName = bindMethodName;
+            this.flagsMethodName = flagsMethodName;
+            this.rawNativeConcat = rawNativeConcat;
         }
     }
 
@@ -167,10 +176,12 @@ public final class Rewriter {
         NativeVmTranslator.VmContext vmCtx = new NativeVmTranslator.VmContext(meta);
 
         String randomTag = String.format(Locale.ROOT, "%08x", meta.nextInt());
-        String bootMethodName = "$kn_b_" + randomTag;
-        String payloadEntryPath = "META-INF/.kn_" + randomTag + ".bin";
-        String loaderPackagePrefix = "dev/kxwie/studios/kiwinative/rt_" + randomTag + "/";
-        String loaderInternalName = loaderPackagePrefix + "KiwiNativeLoader";
+        String bootMethodName = "b" + randomTag;
+        String payloadEntryPath = "META-INF/." + randomTag + ".dat";
+        String loaderPackagePrefix = "r" + randomTag + "/";
+        LoaderResources.NamePlan namePlan = LoaderResources.createNamePlan(
+                loaderPackagePrefix, bootMethodName, meta.nextKey());
+        String loaderInternalName = namePlan.loaderInternalName;
 
         int classIndex = 0;
         int totalMethods = 0;
@@ -182,7 +193,7 @@ public final class Rewriter {
             byte[] bytes = entry.getValue();
             if (name.endsWith(".class") && !name.startsWith("META-INF/versions/")) {
                 ClassNativizer.Result result = ClassNativizer.nativize(
-                        name, bytes, classIndex++, config, meta, loaderInternalName, vmCtx, externallyReferencedFields);
+                        name, bytes, classIndex++, config, meta, loaderInternalName, namePlan.bindMethodName, vmCtx, externallyReferencedFields);
                 if (result.nativized() && result.internalName != null && seenInternalNames.add(result.internalName)) {
                     entries.put(name, result.bytes);
                     Log.debug("Nativized <" + result.internalName + "> (" + result.registrations.size() + " method(s))");
@@ -203,7 +214,7 @@ public final class Rewriter {
         if (units.isEmpty()) {
             Log.warn("No eligible methods matched configuration; copying input JAR without native payload.");
             repackage(output, entries, null, null, manifest);
-            return new RewriteSummary(0, 0, 0, 0, 0, 0, null, bootMethodName, null);
+            return new RewriteSummary(0, 0, 0, 0, 0, 0, null, bootMethodName, null, namePlan.bindMethodName, namePlan.flagsMethodName, new byte[0]);
         }
 
         int embeddedFlags = (config.options().isAntiDebugEnabled() ? 1 : 0)
@@ -221,8 +232,7 @@ public final class Rewriter {
         LoaderResources.PreparedCore preparedCore = LoaderResources.prepareCore(
                 embeddedFlags,
                 payloadEntryPath,
-                loaderPackagePrefix,
-                bootMethodName,
+                namePlan,
                 payloadKey0,
                 payloadKey1,
                 payloadNonce,
@@ -279,8 +289,13 @@ public final class Rewriter {
 
         byte[] rawConcat = concat(libraries);
         byte[] compressed = compress(rawConcat);
+        long nameTag = LoaderResources.computeNameTag(
+                namePlan.loaderInternalName.replace('/', '.'),
+                streamWeyl, streamMul1, streamMul2
+        );
+        long bindTag = nameTag ^ preparedCore.siblingTag;
         byte[] encryptedPayload = LoaderResources.encryptPayload(
-                compressed, payloadKey0, payloadKey1, payloadNonce,
+                compressed, payloadKey0 ^ bindTag, payloadKey1, payloadNonce,
                 streamWeyl, streamMul1, streamMul2
         );
         Log.info(String.format(Locale.US, "Compressed & encrypted native payload: %s -> %s (%.1f%%)",
@@ -289,7 +304,7 @@ public final class Rewriter {
 
         entries.putAll(preparedCore.classes);
         entries.putAll(LoaderResources.buildLayout(
-                layout.toString(), layoutKey0, layoutKey1, loaderPackagePrefix,
+                layout.toString(), layoutKey0 ^ bindTag, layoutKey1, namePlan,
                 streamWeyl, streamMul1, streamMul2
         ));
 
@@ -303,7 +318,10 @@ public final class Rewriter {
                 encryptedPayload.length,
                 payloadEntryPath,
                 bootMethodName,
-                preparedCore.loaderClassPath
+                preparedCore.loaderClassPath,
+                namePlan.bindMethodName,
+                namePlan.flagsMethodName,
+                rawConcat
         );
     }
 
@@ -964,6 +982,9 @@ public final class Rewriter {
                 .append("            const uint64_t salt = 0x").append(Long.toHexString(hs.fnTblSalt)).append("ULL;\n")
                 .append("            size_t n = (size_t)cnt;\n")
                 .append("            size_t base = (size_t)st;\n")
+                .append("#if defined(__clang__)\n")
+                .append("#pragma clang loop vectorize(disable) unroll(disable)\n")
+                .append("#endif\n")
                 .append("            for (size_t i = 0; i < n; i++) {\n")
                 .append("                size_t fidx = base + i;\n")
                 .append("                uintptr_t mask = (uintptr_t)kn_sm64(rt ^ ((uint64_t)fidx * 0x").append(idxMulHex).append("ULL) ^ salt);\n")

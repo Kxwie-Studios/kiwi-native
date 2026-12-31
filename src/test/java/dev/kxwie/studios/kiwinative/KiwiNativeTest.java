@@ -308,7 +308,7 @@ class KiwiNativeTest {
         assertTrue(summary.rawPayloadBytes > 0);
         assertTrue(summary.compressedPayloadBytes > 0);
 
-        verifyTransformedJarBytecode(outputJar, summary.payloadEntryPath, summary.loaderClassPath);
+        verifyTransformedJarBytecode(outputJar, summary);
 
         Map<String, Object> baseline = runFixtureSuite(inputJar);
         Map<String, Object> nativized = runFixtureSuite(outputJar);
@@ -333,12 +333,10 @@ class KiwiNativeTest {
         assertTrue(root instanceof UnsatisfiedLinkError, "Expected UnsatisfiedLinkError, got: " + root);
         String msg = root.getMessage();
         assertNotNull(msg);
-        assertTrue(msg.toLowerCase().contains("integrity")
-                        || msg.toLowerCase().contains("sha-256")
-                        || msg.toLowerCase().contains("extract"),
+        assertTrue(msg.startsWith("E"),
                 "Unexpected tamper message: " + msg);
 
-        Path patchedLoaderJar = patchLoaderFlags(outputJar, summary.loaderClassPath, tempDir.resolve("fixture-loader-patched.jar"));
+        Path patchedLoaderJar = patchLoaderFlags(outputJar, summary.loaderClassPath, summary.flagsMethodName, tempDir.resolve("fixture-loader-patched.jar"));
         Throwable loaderTamper = assertThrows(Throwable.class, () -> runFixtureSuite(patchedLoaderJar));
         Throwable loaderRoot = unwrap(loaderTamper);
         assertTrue(loaderRoot instanceof UnsatisfiedLinkError || loaderRoot instanceof ExceptionInInitializerError,
@@ -473,7 +471,7 @@ class KiwiNativeTest {
         byte[] rawPayload = readJarEntry(outJar, summary.payloadEntryPath);
         assertNotRawLzma2(rawPayload);
 
-        byte[] nativeBin = extractNativeBinary(outJar, summary.payloadEntryPath, summary.loaderClassPath);
+        byte[] nativeBin = summary.rawNativeConcat;
         assertFalse(containsIntBytes(nativeBin, 0xA5C39147), "Plaintext 0xA5C39147 leaked into native binary");
         assertFalse(containsIntBytes(nativeBin, 0x7C41A93B), "Plaintext 0x7C41A93B leaked into native binary");
         assertFalse(containsIntBytes(nativeBin, 0x5BD1E995), "Plaintext 0x5BD1E995 leaked into native binary");
@@ -575,7 +573,7 @@ class KiwiNativeTest {
         assertEquals(4, summary.nativizedMethods);
         assertEquals(3, summary.vmMethods, "Expected 3 VM-compiled methods + 1 graceful fallback, got " + summary.vmMethods);
 
-        byte[] nativeBin = extractNativeBinary(outJar, summary.payloadEntryPath, summary.loaderClassPath);
+        byte[] nativeBin = summary.rawNativeConcat;
         String binAscii = new String(nativeBin, StandardCharsets.ISO_8859_1);
         assertFalse(binAscii.contains("RegisterNatives failed"), "Plaintext RegisterNatives failed leaked");
         assertFalse(binAscii.contains("java/lang/UnsatisfiedLinkError"), "Plaintext UnsatisfiedLinkError leaked");
@@ -690,7 +688,7 @@ class KiwiNativeTest {
         assertFalse(containsBytes(transformedClass, "KiwiV2!~".getBytes(StandardCharsets.ISO_8859_1)),
                 "FLAG_CT plaintext leaked in class");
 
-        byte[] nativeBin = extractNativeBinary(outJar, summary.payloadEntryPath, summary.loaderClassPath);
+        byte[] nativeBin = summary.rawNativeConcat;
         assertFalse(containsIntBytes(nativeBin, 0x13579BDF), "Hoisted ROUND_MUL[0] leaked in DLL");
         assertFalse(containsIntBytes(nativeBin, 0x2468ACE1), "Hoisted ROUND_MUL[1] leaked in DLL");
         assertFalse(containsBytes(nativeBin, "KiwiV2!~".getBytes(StandardCharsets.ISO_8859_1)),
@@ -946,7 +944,10 @@ class KiwiNativeTest {
         return root;
     }
 
-    private static void verifyTransformedJarBytecode(Path outputJar, String payloadPath, String loaderClassPath) throws IOException {
+    private static void verifyTransformedJarBytecode(Path outputJar, Rewriter.RewriteSummary summary) throws IOException {
+        String payloadPath = summary.payloadEntryPath;
+        String loaderClassPath = summary.loaderClassPath;
+        String bindMethodName = summary.bindMethodName;
         boolean hasPayload = false;
         boolean hasLoader = false;
         boolean fixtureNativeChecked = false;
@@ -958,6 +959,9 @@ class KiwiNativeTest {
                 String name = entry.getName();
                 assertFalse(name.endsWith("layout.txt"), "Plaintext layout.txt should not be emitted");
                 assertFalse(name.endsWith("flags.txt"), "Plaintext flags.txt should not be emitted");
+                assertFalse(name.contains("KiwiNativeLoader"), "Loader class name should be randomized: " + name);
+                assertFalse(name.contains("SplitMixStream"), "Stream class name should be randomized: " + name);
+                assertFalse(name.contains("KnLayout"), "Layout class name should be randomized: " + name);
                 if (payloadPath.equals(name)) {
                     hasPayload = true;
                     byte[] payload = jar.getInputStream(entry).readAllBytes();
@@ -980,7 +984,7 @@ class KiwiNativeTest {
                             for (AbstractInsnNode insn : mn.instructions) {
                                 if (insn instanceof MethodInsnNode call
                                         && loaderInternal.equals(call.owner)
-                                        && "bind".equals(call.name)) {
+                                        && bindMethodName.equals(call.name)) {
                                     bindsViaLoader = true;
                                 }
                             }
@@ -995,7 +999,7 @@ class KiwiNativeTest {
                         }
                     }
                     assertEquals(4, nativeMethods);
-                    assertTrue(bindsViaLoader, "Class <clinit> must bind through relocated KiwiNativeLoader.bind");
+                    assertTrue(bindsViaLoader, "Class <clinit> must bind through relocated loader bind method");
                     fixtureNativeChecked = true;
                 } else if ("fixture/ExcludedHelper.class".equals(name)) {
                     ClassNode cn = new ClassNode();
@@ -1012,7 +1016,7 @@ class KiwiNativeTest {
         }
 
         assertTrue(hasPayload, "Missing encrypted native payload");
-        assertTrue(hasLoader, "Missing embedded KiwiNativeLoader");
+        assertTrue(hasLoader, "Missing embedded relocated loader");
         assertTrue(fixtureNativeChecked, "NativeHarness was not nativized");
         assertTrue(excludedStayedJava, "ExcludedHelper should not have been nativized");
     }
@@ -1140,7 +1144,7 @@ class KiwiNativeTest {
         throw new IllegalStateException("Unmapped PE RVA: 0x" + Integer.toHexString(rva));
     }
 
-    private static Path patchLoaderFlags(Path sourceJar, String loaderClassPath, Path targetJar) throws IOException {
+    private static Path patchLoaderFlags(Path sourceJar, String loaderClassPath, String flagsMethodName, Path targetJar) throws IOException {
         try (JarFile in = new JarFile(sourceJar.toFile());
              JarOutputStream out = new JarOutputStream(Files.newOutputStream(targetJar))) {
             for (JarEntry entry : Collections.list(in.entries())) {
@@ -1150,7 +1154,7 @@ class KiwiNativeTest {
                     ClassNode cn = new ClassNode();
                     new ClassReader(data).accept(cn, 0);
                     for (MethodNode mn : cn.methods) {
-                        if ("embeddedFlags".equals(mn.name) && "()I".equals(mn.desc)) {
+                        if (flagsMethodName.equals(mn.name) && "()I".equals(mn.desc)) {
                             InsnList body = new InsnList();
                             body.add(new InsnNode(Opcodes.ICONST_0));
                             body.add(new InsnNode(Opcodes.IRETURN));

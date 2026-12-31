@@ -32,6 +32,9 @@ public final class MethodMatcher {
         if (pattern == null) {
             return null;
         }
+        if ("*".equals(pattern)) {
+            return Pattern.compile(".*");
+        }
         if (isDescriptor && isLiteralDescriptor(pattern)) {
             return Pattern.compile(Pattern.quote(pattern));
         }

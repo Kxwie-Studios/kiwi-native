@@ -77,6 +77,8 @@ public final class NativeMetaPool {
     private final long vmFbMul;
     private final int vmFbRot;
     private final int vmRkRot;
+    private final long pebHashInit;
+    private final long pebHashPrime;
 
     private final long[] expectedShares = new long[64];
     private final int poly32S0;
@@ -180,6 +182,8 @@ public final class NativeMetaPool {
         this.vmFbMul = randomOdd64(this.rng);
         this.vmFbRot = 3 + this.rng.nextInt(25);
         this.vmRkRot = 5 + this.rng.nextInt(21);
+        this.pebHashInit = randomOdd64(this.rng);
+        this.pebHashPrime = randomOdd64(this.rng);
 
         for (int i = 0; i < 64; i++) {
             this.expectedShares[i] = mix64(this.runtimeXor ^ this.shareSalt ^ ((long) i * this.idxMul));
@@ -1600,37 +1604,128 @@ public final class NativeMetaPool {
         return out.toString();
     }
 
+    private long pebHash(String s, boolean lowercase) {
+        long h = this.pebHashInit;
+        for (int i = 0; i < s.length(); i++) {
+            int c = s.charAt(i) & 0xFF;
+            if (lowercase && c >= 'A' && c <= 'Z') {
+                c += 32;
+            }
+            h = (h ^ (long) c) * this.pebHashPrime;
+        }
+        return h;
+    }
+
     private String emitAntiDebugProbes(String lk) {
-        StringBuilder out = new StringBuilder(2048);
-        out.append("static uint32_t kn_probe_early(void) {\n")
-                .append("    uint32_t p = 0u;\n")
-                .append("#if KN_ANTI_DEBUG\n")
-                .append("#ifdef _WIN32\n")
-                .append("    if (IsDebuggerPresent()) p |= 1u;\n")
-                .append("    BOOL remote = FALSE;\n")
-                .append("    if (CheckRemoteDebuggerPresent(GetCurrentProcess(), &remote) && remote) p |= 2u;\n")
-                .append("#if defined(_M_X64) || defined(_M_AMD64) || defined(__x86_64__)\n")
+        StringBuilder out = new StringBuilder(4096);
+        long hKernel32 = pebHash("kernel32.dll", true);
+        long hIsDbg = pebHash("IsDebuggerPresent", false);
+        long hCheckRemote = pebHash("CheckRemoteDebuggerPresent", false);
+        long hGetThreadCtx = pebHash("GetThreadContext", false);
+        long hGetModHandleA = pebHash("GetModuleHandleA", false);
+        String hInitHex = Long.toHexString(this.pebHashInit);
+        String hPrimeHex = Long.toHexString(this.pebHashPrime);
+
+        out.append("#if KN_ANTI_DEBUG && defined(_WIN32) && (defined(_M_X64) || defined(_M_AMD64) || defined(__x86_64__))\n")
+                .append("static uint64_t kn_peb_ptr(void) {\n")
                 .append("    uint64_t peb = 0ULL;\n")
                 .append("#ifdef _MSC_VER\n")
                 .append("    peb = __readgsqword(0x60);\n")
                 .append("#else\n")
                 .append("    __asm__ volatile(\"movq %%gs:0x60, %0\" : \"=r\"(peb));\n")
                 .append("#endif\n")
-                .append("    if (peb != 0ULL) {\n")
-                .append("        const uint8_t *pb = (const uint8_t *)(uintptr_t)peb;\n")
-                .append("        if (pb[0x02] != 0u) p |= 4u;\n")
-                .append("        uint32_t ntgf = 0u;\n")
-                .append("        memcpy(&ntgf, pb + 0xBC, sizeof(ntgf));\n")
-                .append("        if ((ntgf & 0x70u) != 0u) p |= 8u;\n")
+                .append("    return peb;\n")
+                .append("}\n")
+                .append("static void *kn_peb_resolve(uint64_t mod_hash, uint64_t fn_hash) {\n")
+                .append("    uint64_t peb = kn_peb_ptr();\n")
+                .append("    if (peb == 0ULL) return NULL;\n")
+                .append("    const uint8_t *ldr = *(const uint8_t *const *)(uintptr_t)(peb + 0x18ULL);\n")
+                .append("    if (ldr == NULL) return NULL;\n")
+                .append("    const uint8_t *head = ldr + 0x20;\n")
+                .append("    const uint8_t *cur = *(const uint8_t *const *)head;\n")
+                .append("    for (int step = 0; cur != NULL && cur != head && step < 512; step++) {\n")
+                .append("        const uint8_t *base = *(const uint8_t *const *)(cur + 0x20);\n")
+                .append("        uint16_t nbytes = *(const uint16_t *)(cur + 0x48);\n")
+                .append("        const uint16_t *wbuf = *(const uint16_t *const *)(cur + 0x50);\n")
+                .append("        if (base != NULL && wbuf != NULL && nbytes > 0u) {\n")
+                .append("            uint64_t mh = 0x").append(hInitHex).append("ULL;\n")
+                .append("            uint32_t wlen = (uint32_t)(nbytes >> 1);\n")
+                .append("            for (uint32_t i = 0; i < wlen; i++) {\n")
+                .append("                uint32_t c = (uint32_t)(wbuf[i] & 0xFFu);\n")
+                .append("                if (c >= (uint32_t)'A' && c <= (uint32_t)'Z') c += 32u;\n")
+                .append("                mh = (mh ^ (uint64_t)c) * 0x").append(hPrimeHex).append("ULL;\n")
+                .append("            }\n")
+                .append("            if (mh == mod_hash) {\n")
+                .append("                if (*(const uint16_t *)base != 0x5A4Du) return NULL;\n")
+                .append("                uint32_t lfanew = *(const uint32_t *)(base + 0x3C);\n")
+                .append("                if (*(const uint32_t *)(base + lfanew) != 0x00004550u) return NULL;\n")
+                .append("                const uint8_t *opt = base + lfanew + 0x18;\n")
+                .append("                uint16_t magic = *(const uint16_t *)opt;\n")
+                .append("                uint32_t ddoff = (magic == 0x20Bu) ? 0x70u : 0x60u;\n")
+                .append("                uint32_t exprva = *(const uint32_t *)(opt + ddoff);\n")
+                .append("                uint32_t expsz = *(const uint32_t *)(opt + ddoff + 4u);\n")
+                .append("                if (exprva == 0u) return NULL;\n")
+                .append("                const uint8_t *exp = base + exprva;\n")
+                .append("                uint32_t nnames = *(const uint32_t *)(exp + 0x18);\n")
+                .append("                const uint32_t *fn_rvas = (const uint32_t *)(base + *(const uint32_t *)(exp + 0x1C));\n")
+                .append("                const uint32_t *nm_rvas = (const uint32_t *)(base + *(const uint32_t *)(exp + 0x20));\n")
+                .append("                const uint16_t *ords = (const uint16_t *)(base + *(const uint32_t *)(exp + 0x24));\n")
+                .append("                for (uint32_t i = 0; i < nnames; i++) {\n")
+                .append("                    const char *nm = (const char *)(base + nm_rvas[i]);\n")
+                .append("                    uint64_t fh = 0x").append(hInitHex).append("ULL;\n")
+                .append("                    for (const unsigned char *q = (const unsigned char *)nm; *q != 0u; q++) {\n")
+                .append("                        fh = (fh ^ (uint64_t)(*q)) * 0x").append(hPrimeHex).append("ULL;\n")
+                .append("                    }\n")
+                .append("                    if (fh == fn_hash) {\n")
+                .append("                        uint32_t frva = fn_rvas[ords[i]];\n")
+                .append("                        if (frva < exprva || frva >= exprva + expsz) {\n")
+                .append("                            return (void *)(uintptr_t)(base + frva);\n")
+                .append("                        }\n")
+                .append("                        return NULL;\n")
+                .append("                    }\n")
+                .append("                }\n")
+                .append("                return NULL;\n")
+                .append("            }\n")
+                .append("        }\n")
+                .append("        cur = *(const uint8_t *const *)cur;\n")
                 .append("    }\n")
+                .append("    return NULL;\n")
+                .append("}\n")
                 .append("#endif\n")
-                .append("#if defined(_M_X64) || defined(_M_AMD64) || defined(__x86_64__) || defined(_M_IX86) || defined(__i386__)\n")
-                .append("    CONTEXT ctx;\n")
-                .append("    memset(&ctx, 0, sizeof(ctx));\n")
-                .append("    ctx.ContextFlags = CONTEXT_DEBUG_REGISTERS;\n")
-                .append("    if (GetThreadContext(GetCurrentThread(), &ctx)) {\n")
-                .append("        if ((ctx.Dr0 | ctx.Dr1 | ctx.Dr2 | ctx.Dr3) != 0) p |= 16u;\n")
+                .append("static uint32_t kn_probe_early(void) {\n")
+                .append("    uint32_t p = 0u;\n")
+                .append("#if KN_ANTI_DEBUG\n")
+                .append("#ifdef _WIN32\n")
+                .append("#if defined(_M_X64) || defined(_M_AMD64) || defined(__x86_64__)\n")
+                .append("    {\n")
+                .append("        typedef BOOL (WINAPI *kn_idp_fn)(void);\n")
+                .append("        typedef BOOL (WINAPI *kn_crdp_fn)(HANDLE, PBOOL);\n")
+                .append("        typedef BOOL (WINAPI *kn_gtc_fn)(HANDLE, LPCONTEXT);\n")
+                .append("        kn_idp_fn fn_idp = (kn_idp_fn)kn_peb_resolve(0x").append(Long.toHexString(hKernel32)).append("ULL, 0x").append(Long.toHexString(hIsDbg)).append("ULL);\n")
+                .append("        if (fn_idp != NULL && fn_idp()) p |= 1u;\n")
+                .append("        kn_crdp_fn fn_crdp = (kn_crdp_fn)kn_peb_resolve(0x").append(Long.toHexString(hKernel32)).append("ULL, 0x").append(Long.toHexString(hCheckRemote)).append("ULL);\n")
+                .append("        BOOL remote = FALSE;\n")
+                .append("        if (fn_crdp != NULL && fn_crdp((HANDLE)(intptr_t)-1, &remote) && remote) p |= 2u;\n")
+                .append("        uint64_t peb = kn_peb_ptr();\n")
+                .append("        if (peb != 0ULL) {\n")
+                .append("            const uint8_t *pb = (const uint8_t *)(uintptr_t)peb;\n")
+                .append("            if (pb[0x02] != 0u) p |= 4u;\n")
+                .append("            uint32_t ntgf = 0u;\n")
+                .append("            memcpy(&ntgf, pb + 0xBC, sizeof(ntgf));\n")
+                .append("            if ((ntgf & 0x70u) != 0u) p |= 8u;\n")
+                .append("        }\n")
+                .append("        kn_gtc_fn fn_gtc = (kn_gtc_fn)kn_peb_resolve(0x").append(Long.toHexString(hKernel32)).append("ULL, 0x").append(Long.toHexString(hGetThreadCtx)).append("ULL);\n")
+                .append("        CONTEXT ctx;\n")
+                .append("        memset(&ctx, 0, sizeof(ctx));\n")
+                .append("        ctx.ContextFlags = CONTEXT_DEBUG_REGISTERS;\n")
+                .append("        if (fn_gtc != NULL && fn_gtc((HANDLE)(intptr_t)-2, &ctx)) {\n")
+                .append("            if ((ctx.Dr0 | ctx.Dr1 | ctx.Dr2 | ctx.Dr3) != 0) p |= 16u;\n")
+                .append("        }\n")
                 .append("    }\n")
+                .append("#else\n")
+                .append("    if (IsDebuggerPresent()) p |= 1u;\n")
+                .append("    BOOL remote = FALSE;\n")
+                .append("    if (CheckRemoteDebuggerPresent(GetCurrentProcess(), &remote) && remote) p |= 2u;\n")
                 .append("#endif\n")
                 .append("#elif defined(__APPLE__)\n")
                 .append("    int mib[4] = { CTL_KERN, KERN_PROC, KERN_PROC_PID, getpid() };\n")
@@ -1651,6 +1746,18 @@ public final class NativeMetaPool {
                 .append(this.adInstrDllId).append("u, ")
                 .append(this.adFridaAgentId).append("u, ")
                 .append(this.adFridaGadgetId).append("u };\n")
+                .append("#if defined(_M_X64) || defined(_M_AMD64) || defined(__x86_64__)\n")
+                .append("    typedef HMODULE (WINAPI *kn_gmha_fn)(LPCSTR);\n")
+                .append("    kn_gmha_fn fn_gmha = (kn_gmha_fn)kn_peb_resolve(0x").append(Long.toHexString(hKernel32)).append("ULL, 0x").append(Long.toHexString(hGetModHandleA)).append("ULL);\n")
+                .append("    for (int i = 0; i < 4; i++) {\n")
+                .append("        char mb[64]; size_t ml = 0;\n")
+                .append("        char *ms = kn_meta_dec(mods[i], mb, sizeof(mb), &ml);\n")
+                .append("        if (ms != NULL) {\n")
+                .append("            if (fn_gmha != NULL && fn_gmha(ms) != NULL) p |= (32u << i);\n")
+                .append("            kn_meta_free(ms, mb, ml);\n")
+                .append("        }\n")
+                .append("    }\n")
+                .append("#else\n")
                 .append("    for (int i = 0; i < 4; i++) {\n")
                 .append("        char mb[64]; size_t ml = 0;\n")
                 .append("        char *ms = kn_meta_dec(mods[i], mb, sizeof(mb), &ml);\n")
@@ -1659,6 +1766,7 @@ public final class NativeMetaPool {
                 .append("            kn_meta_free(ms, mb, ml);\n")
                 .append("        }\n")
                 .append("    }\n")
+                .append("#endif\n")
                 .append("#elif defined(__linux__)\n")
                 .append("    {\n")
                 .append("        char pb[64], tb[64]; size_t pl = 0, tl = 0;\n")

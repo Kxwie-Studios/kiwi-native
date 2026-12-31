@@ -81,7 +81,22 @@ public final class ClassNativizer {
             NativeVmTranslator.VmContext vmCtx,
             Set<String> externallyReferencedFields
     ) {
+        return nativize(entryName, bytes, classIndex, config, meta, loaderInternalName, "bind", vmCtx, externallyReferencedFields);
+    }
+
+    public static Result nativize(
+            String entryName,
+            byte[] bytes,
+            int classIndex,
+            Config config,
+            NativeMetaPool meta,
+            String loaderInternalName,
+            String bindMethodName,
+            NativeVmTranslator.VmContext vmCtx,
+            Set<String> externallyReferencedFields
+    ) {
         String effectiveLoader = (loaderInternalName == null || loaderInternalName.isBlank()) ? LOADER : loaderInternalName;
+        String effectiveBind = (bindMethodName == null || bindMethodName.isBlank()) ? "bind" : bindMethodName;
         if (entryName.startsWith(LOADER_PREFIX)
                 || entryName.startsWith("dev/kxwie/studios/kiwinative/rt_")
                 || entryName.startsWith("META-INF/versions/")
@@ -274,11 +289,13 @@ public final class ClassNativizer {
         prefix.add(new MethodInsnNode(
                 Opcodes.INVOKESTATIC,
                 effectiveLoader,
-                "bind",
+                effectiveBind,
                 "(Ljava/lang/Class;J)V",
                 false
         ));
         clinit.instructions.insert(prefix);
+        node.sourceFile = null;
+        node.sourceDebug = null;
 
         ClassWriter writer = new ClassWriter(ClassWriter.COMPUTE_MAXS);
         node.accept(writer);

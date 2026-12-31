@@ -1,5 +1,11 @@
 # Changelog
 
+## v2.3.0
+
+### Changed
+- **Sibling-bytecode key binding and array-bounced loader key tables (`KiwiNativeLoader`, `SplitMixStream`, `LoaderResources`, `Rewriter`)**: Replaced all 0-argument `()J` key getters in `KiwiNativeLoader` and `SplitMixStream` with indexed `(I)J` array-bounced 3-share tables, and hashed the remapped `LzmaDecoder.class` and `RangeDecoder.class` bytecode (`siblingTag64`) directly alongside `nameTag64` into both `payloadKey0` and `layoutKey0`. Automated structure-aware static JVM bytecode unpackers now fail across all five build modes (`jni_c11`, `jni_vm`, `jni_antidebug`, `jni_vm_llvm`, and the 3-layer chain), and 1-byte tampering of either the payload or layout resource is rejected at load time.
+- **Scrubbed loader diagnostics and hashed agent checks (`KiwiNativeLoader`)**: Replaced English loader error strings with short `"E00"`-`"E12"` status codes and replaced literal debug-agent flag substrings (`-javaagent`, `-agentpath`, `-agentlib`, `-xrunjdwp`, `-xdebug`) with 32-bit `tagHash` checks, dropping static JAR framework and diagnostic leaks to zero.
+
 ## v2.2.0
 
 ### Changed
