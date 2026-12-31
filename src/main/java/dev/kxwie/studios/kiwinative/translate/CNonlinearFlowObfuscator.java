@@ -192,7 +192,7 @@ public final class CNonlinearFlowObfuscator {
     public String emitBlockEntryUpdate(Block b) {
         return "_rk = kn_rotl32(_rk ^ " + Integer.toUnsignedString(b.blockSalt) + "u, " + b.rot
                 + "u) + ((uint32_t)kn_rt_shares[" + b.shareSlot + "] & 0xFFFFu); "
-                + "{ uint32_t _bv = _rk ^ _st ^ _kn_allocs; if (kn_bij32(_bv) == kn_bij32_twin(_bv)) _rk ^= (_bv | 1u); }";
+                + "{ uint32_t _bv = _rk ^ (_st ^ (uint32_t)_pacc) ^ _kn_allocs; if (kn_bij32(_bv) == kn_bij32_twin(_bv)) _rk ^= (_bv | 1u); }";
     }
 
     public String emitTransitionTo(Block from, Block to, String compactPrefix) {
@@ -200,13 +200,19 @@ public final class CNonlinearFlowObfuscator {
         int dstRk = to != null ? to.entryRk : this.exitEntryRk;
         int deltaSt = dstSt ^ stepMix(from.stateToken, from.postRk);
         int deltaRk = dstRk ^ stepMix(from.postRk, dstSt);
-        StringBuilder sb = new StringBuilder(192);
+        long pSalt = this.meta.nextKey() | 1L;
+        long pMul = this.meta.nextKey() | 1L;
+        int pRot = 7 + this.meta.nextInt(45);
+        StringBuilder sb = new StringBuilder(256);
         sb.append("{ ");
         if (compactPrefix != null && !compactPrefix.isEmpty()) {
             sb.append(compactPrefix);
         }
-        sb.append("_st = kn_step_state(_st, _rk, ").append(Integer.toUnsignedString(deltaSt)).append("u); ")
+        sb.append("_st = kn_step_state(_st ^ (uint32_t)_pacc, _rk, ").append(Integer.toUnsignedString(deltaSt)).append("u); ")
                 .append("_rk = kn_step_state(_rk, _st, ").append(Integer.toUnsignedString(deltaRk)).append("u); ")
+                .append("_pacc = kn_sbox_arx64(_pacc, 0x").append(Long.toHexString(pSalt))
+                .append("ULL, 0x").append(Long.toHexString(pMul)).append("ULL, ").append(pRot).append("u); ")
+                .append("_st ^= (uint32_t)_pacc; ")
                 .append("KN_DISPATCH(); }");
         return sb.toString();
     }
@@ -224,8 +230,11 @@ public final class CNonlinearFlowObfuscator {
         int dStFalse = fSt ^ stMix;
         int dRkTrue = tRk ^ stepMix(from.postRk, tSt);
         int dRkFalse = fRk ^ stepMix(from.postRk, fSt);
+        long pSalt = this.meta.nextKey() | 1L;
+        long pMul = this.meta.nextKey() | 1L;
+        int pRot = 7 + this.meta.nextInt(45);
 
-        StringBuilder sb = new StringBuilder(320);
+        StringBuilder sb = new StringBuilder(384);
         sb.append("{ int _bc = (").append(condExpr).append(") ? 1 : 0; ");
         if (compactPrefix != null && !compactPrefix.isEmpty()) {
             sb.append(compactPrefix);
@@ -235,8 +244,11 @@ public final class CNonlinearFlowObfuscator {
                 .append(Integer.toUnsignedString(dStFalse)).append("u & ~_m); ")
                 .append("uint32_t _dr = (").append(Integer.toUnsignedString(dRkTrue)).append("u & _m) | (")
                 .append(Integer.toUnsignedString(dRkFalse)).append("u & ~_m); ")
-                .append("_st = kn_step_state(_st, _rk, _ds); ")
+                .append("_st = kn_step_state(_st ^ (uint32_t)_pacc, _rk, _ds); ")
                 .append("_rk = kn_step_state(_rk, _st, _dr); ")
+                .append("_pacc = kn_sbox_arx64(_pacc, 0x").append(Long.toHexString(pSalt))
+                .append("ULL, 0x").append(Long.toHexString(pMul)).append("ULL, ").append(pRot).append("u); ")
+                .append("_st ^= (uint32_t)_pacc; ")
                 .append("KN_DISPATCH(); }");
         return sb.toString();
     }
@@ -249,25 +261,55 @@ public final class CNonlinearFlowObfuscator {
         int c1 = this.meta.nextInt();
         int deltaSt = target.stateToken ^ stepMix(decoyBlock.stateToken, decoyBlock.postRk);
         int deltaRk = target.entryRk ^ stepMix(decoyBlock.postRk, target.stateToken);
+        long pSalt = this.meta.nextKey() | 1L;
+        long pMul = this.meta.nextKey() | 1L;
+        int pRot = 7 + this.meta.nextInt(45);
         return "            " + emitBlockEntryUpdate(decoyBlock) + "\n"
                 + "            _kn_dacc = kn_mba_xor32(kn_mba_add32(_kn_dacc, (uint32_t)kn_rt_shares[" + s1 + "], "
                 + s2 + "u), " + Integer.toUnsignedString(c1) + "u, " + s1 + "u);\n"
-                + "            _st = kn_step_state(_st, _rk, " + Integer.toUnsignedString(deltaSt) + "u);\n"
+                + "            _st = kn_step_state(_st ^ (uint32_t)_pacc, _rk, " + Integer.toUnsignedString(deltaSt) + "u);\n"
                 + "            _rk = kn_step_state(_rk, _st, " + Integer.toUnsignedString(deltaRk) + "u);\n"
+                + "            _pacc = kn_sbox_arx64(_pacc, 0x" + Long.toHexString(pSalt)
+                + "ULL, 0x" + Long.toHexString(pMul) + "ULL, " + pRot + "u);\n"
+                + "            _st ^= (uint32_t)_pacc;\n"
                 + "            KN_DISPATCH();\n";
     }
 
     public void emitPrologueAndDispatch(StringBuilder out, String popDefaultReturn, List<String> blockBodies) {
+        emitPrologueAndDispatch(out, popDefaultReturn, blockBodies, List.of());
+    }
+
+    public void emitPrologueAndDispatch(
+            StringBuilder out, String popDefaultReturn, List<String> blockBodies, List<String> intArgExprs
+    ) {
         Block entry = entryBlock();
         int n = this.allBlocks.size();
         int flowMask = this.meta.flowMask();
         int initMask = this.meta.nextInt();
         int initStMasked = entry.stateToken ^ initMask;
         int initRkMasked = entry.entryRk ^ (initMask ^ flowMask);
+        int pSlot = this.meta.nextInt(64);
 
         out.append("    uint32_t _kn_dacc = 0u; (void)_kn_dacc;\n");
-        out.append("    uint32_t _st = kn_bar32(").append(Integer.toUnsignedString(initStMasked))
-                .append("u) ^ ").append(Integer.toUnsignedString(initMask)).append("u;\n");
+        out.append("    uint64_t _pacc = kn_rt_shares[").append(pSlot).append("];\n");
+        if (intArgExprs != null) {
+            for (String argExpr : intArgExprs) {
+                long am = this.meta.nextKey() | 1L;
+                long aa = this.meta.nextKey() | 1L;
+                out.append("    _pacc = (_pacc ^ ").append(argExpr).append(") * 0x")
+                        .append(Long.toHexString(am)).append("ULL + 0x")
+                        .append(Long.toHexString(aa)).append("ULL;\n");
+            }
+        }
+        for (int r = 0; r < 4; r++) {
+            long rSalt = this.meta.nextKey() | 1L;
+            long rMul = this.meta.nextKey() | 1L;
+            int rRot = 7 + this.meta.nextInt(45);
+            out.append("    _pacc = kn_sbox_arx64(_pacc, 0x").append(Long.toHexString(rSalt))
+                    .append("ULL, 0x").append(Long.toHexString(rMul)).append("ULL, ").append(rRot).append("u);\n");
+        }
+        out.append("    uint32_t _st = (kn_bar32(").append(Integer.toUnsignedString(initStMasked))
+                .append("u) ^ ").append(Integer.toUnsignedString(initMask)).append("u) ^ (uint32_t)_pacc;\n");
         out.append("    uint32_t _rk = kn_bar32(").append(Integer.toUnsignedString(initRkMasked))
                 .append("u) ^ (").append(Integer.toUnsignedString(initMask)).append("u ^ kn_flow_mask);\n");
 
@@ -292,7 +334,7 @@ public final class CNonlinearFlowObfuscator {
         }
         out.append("    L_kn_disp:;\n");
         out.append("    {\n");
-        out.append("        uint32_t _dv = kn_bar32(_st ^ _rk ^ kn_flow_mask);\n");
+        out.append("        uint32_t _dv = kn_bar32((_st ^ (uint32_t)_pacc) ^ _rk ^ kn_flow_mask);\n");
         out.append("        uint32_t _idx = _dv & 0xFFFFu;\n");
         out.append("        if (_idx >= ").append(n).append("u) { ").append(popDefaultReturn).append(" }\n");
         out.append("        uintptr_t _off = _jt[_idx] ^ (uintptr_t)kn_bar32(_jk[_idx] ^ kn_flow_mask);\n");
@@ -308,7 +350,7 @@ public final class CNonlinearFlowObfuscator {
         out.append("#define KN_DISPATCH() goto L_kn_disp\n");
         out.append("    L_kn_disp:;\n");
         out.append("    {\n");
-        out.append("        uint32_t _dv = kn_bar32(_st ^ _rk ^ kn_flow_mask);\n");
+        out.append("        uint32_t _dv = kn_bar32((_st ^ (uint32_t)_pacc) ^ _rk ^ kn_flow_mask);\n");
         out.append("        uint32_t _hub = (_dv ^ kn_flow_mask) & 3u;\n");
         out.append("        switch (_hub) {\n");
         for (int h = 0; h < 4; h++) {

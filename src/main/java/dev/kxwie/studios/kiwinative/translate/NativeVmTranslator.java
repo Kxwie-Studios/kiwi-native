@@ -471,6 +471,7 @@ public final class NativeVmTranslator {
                     .append("    uint32_t allocs;\n")
                     .append("    uint32_t method_salt;\n")
                     .append("    uint64_t rt_key;\n")
+                    .append("    uint64_t sacc;\n")
                     .append("    jvalue ret_val;\n")
                     .append("    uint8_t jumped;\n")
                     .append("    uint8_t halted;\n")
@@ -482,11 +483,26 @@ public final class NativeVmTranslator {
                     .append("static intptr_t kn_vm_rel[256];\n")
                     .append("static const uint64_t kn_vm_tbl_salt = 0x").append(Long.toHexString(this.tblSalt)).append("ULL;\n")
                     .append("static void kn_vm_anchor(KnVmFrame *f, uint32_t w0) { (void)f; (void)w0; kn_rt_shares[1] ^= 0ULL; }\n\n")
+                    .append("static inline uint64_t kn_vm_next_key(KnVmFrame *f, uint32_t r) {\n")
+                    .append("    uint64_t salt = ((uint64_t)f->cur_pc << 32) ^ (uint64_t)f->rk ^ ((uint64_t)r * 0x")
+                    .append(Long.toHexString(this.meta.regMaskMul())).append("ULL) ^ (uint64_t)f->noise;\n")
+                    .append("    f->sacc = kn_sbox_arx64(f->sacc, salt, 0x").append(Long.toHexString(this.meta.regMaskAdd()))
+                    .append("ULL, ").append(this.meta.vmRkRot()).append("u);\n")
+                    .append("    return f->sacc ^ ((uint64_t)f->rk << 17);\n")
+                    .append("}\n")
+                    .append("static inline void kn_vm_store_enc_i(KnVmFrame *f, uint32_t r, uint32_t enc, uint64_t nk) {\n")
+                    .append("    f->reg_k[r] = nk;\n")
+                    .append("    f->regs[r].j = (jlong)((nk & 0xFFFFFFFF00000000ULL) | (uint64_t)enc);\n")
+                    .append("    f->is_ref[r] = 0u;\n")
+                    .append("}\n")
+                    .append("static inline void kn_vm_store_enc_j(KnVmFrame *f, uint32_t r, uint64_t enc, uint64_t nk) {\n")
+                    .append("    f->reg_k[r] = nk;\n")
+                    .append("    f->regs[r].j = (jlong)enc;\n")
+                    .append("    f->is_ref[r] = 0u;\n")
+                    .append("}\n")
                     .append("static inline uint64_t kn_vm_get_raw(KnVmFrame *f, uint32_t r) { return (uint64_t)f->regs[r].j ^ f->reg_k[r]; }\n")
                     .append("static inline void kn_vm_set_raw(KnVmFrame *f, uint32_t r, uint64_t v) {\n")
-                    .append("    uint64_t nk = f->reg_k[r] * 0x").append(Long.toHexString(this.meta.regMaskMul()))
-                    .append("ULL + 0x").append(Long.toHexString(this.meta.regMaskAdd()))
-                    .append("ULL ^ (((uint64_t)f->rk << 17) | (uint64_t)f->noise);\n")
+                    .append("    uint64_t nk = kn_vm_next_key(f, r);\n")
                     .append("    f->reg_k[r] = nk;\n")
                     .append("    f->regs[r].j = (jlong)(v ^ nk);\n")
                     .append("    f->is_ref[r] = 0u;\n")
@@ -616,13 +632,26 @@ public final class NativeVmTranslator {
                     .append("    f.local_count = local_count;\n")
                     .append("    f.method_salt = md.method_salt;\n")
                     .append("    {\n")
-                    .append("        uint64_t rk_seed = f.rt_key ^ ((uint64_t)f.method_salt << 32) ^ (uint64_t)f.rk;\n")
-                    .append("        for (uint32_t i = 0; i < reg_count; i++) {\n")
-                    .append("            rk_seed = rk_seed * 0x").append(Long.toHexString(this.meta.regMaskMul()))
-                    .append("ULL + 0x").append(Long.toHexString(this.meta.regMaskAdd())).append("ULL;\n")
-                    .append("            reg_k[i] = rk_seed;\n")
-                    .append("            if (!is_ref[i]) regs[i].j = (jlong)((uint64_t)regs[i].j ^ rk_seed);\n")
+                    .append("        uint64_t sa = f.rt_key ^ ((uint64_t)f.method_salt << 32) ^ (uint64_t)f.rk;\n")
+                    .append("        for (uint32_t i = 0; i < local_count; i++) {\n")
+                    .append("            if (!is_ref[i]) sa = (sa ^ (uint64_t)regs[i].j) * 0x")
+                    .append(Long.toHexString(this.meta.regMaskMul())).append("ULL + 0x")
+                    .append(Long.toHexString(this.meta.regMaskAdd())).append("ULL;\n")
                     .append("        }\n")
+                    .append("        for (uint32_t r = 0; r < 4u; r++) {\n")
+                    .append("            sa = kn_sbox_arx64(sa, ((uint64_t)r * 0x").append(Long.toHexString(this.meta.regMaskAdd()))
+                    .append("ULL) ^ f.rt_key, 0x").append(Long.toHexString(this.meta.regMaskMul()))
+                    .append("ULL, r * 11u + ").append(this.meta.vmRkRot()).append("u);\n")
+                    .append("        }\n")
+                    .append("        f.sacc = sa;\n")
+                    .append("        for (uint32_t i = 0; i < reg_count; i++) {\n")
+                    .append("            sa = kn_sbox_arx64(sa, (uint64_t)i * 0x").append(Long.toHexString(this.meta.regMaskMul()))
+                    .append("ULL, 0x").append(Long.toHexString(this.meta.regMaskAdd()))
+                    .append("ULL, (i & 31u) + 7u);\n")
+                    .append("            reg_k[i] = sa;\n")
+                    .append("            if (!is_ref[i]) regs[i].j = (jlong)((uint64_t)regs[i].j ^ sa);\n")
+                    .append("        }\n")
+                    .append("        f.sacc = sa;\n")
                     .append("    }\n")
                     .append("    uintptr_t anchor = kn_vm_fn_addr(kn_vm_anchor);\n")
                     .append("    uint32_t steps = 0u;\n")
@@ -749,28 +778,65 @@ public final class NativeVmTranslator {
                     .append("}\n");
 
             for (int al = 0; al < VmOp.ADD_I.aliases; al++) {
-                String expr = switch (al) {
-                    case 1 -> "kn_wb_add32(va, vb)";
-                    case 2 -> "kn_mba2_add32(va, vb, (f->cur_pc + 19u) & 63u)";
-                    default -> "kn_mba_add32(va, vb, f->cur_pc & 63u)";
-                };
                 out.append("static KN_VM_NOINLINE KN_OBF_ATTR void ").append(handlerName(VmOp.ADD_I, al)).append("(KnVmFrame *f, uint32_t w0) {\n")
                         .append("    ").append(unpack(al, "d", "a", "b")).append('\n')
-                        .append("    uint32_t va = (uint32_t)kn_vm_get_i(f, a), vb = (uint32_t)kn_vm_get_i(f, b);\n")
-                        .append("    kn_vm_set_i(f, d, (jint)").append(expr).append(");\n")
-                        .append("}\n");
+                        .append("    uint32_t ea = (uint32_t)(uint64_t)f->regs[a].j, ka = (uint32_t)f->reg_k[a];\n")
+                        .append("    uint32_t eb = (uint32_t)(uint64_t)f->regs[b].j, kb = (uint32_t)f->reg_k[b];\n");
+                if (al == 0) {
+                    out.append("    uint64_t nk = kn_vm_next_key(f, d);\n")
+                            .append("    uint32_t er = kn_wb_enc_add32(ea, ka, eb, kb, (uint32_t)nk);\n")
+                            .append("    kn_vm_store_enc_i(f, d, er, nk);\n");
+                } else if (al == 1) {
+                    out.append("    uint64_t nk = kn_vm_next_key(f, d ^ 3u);\n")
+                            .append("    uint32_t er = kn_wb_enc_add32(eb, kb, ea, ka, (uint32_t)nk);\n")
+                            .append("    kn_vm_store_enc_i(f, d, er, nk);\n");
+                } else {
+                    out.append("    uint32_t km = (uint32_t)kn_vm_next_key(f, a);\n")
+                            .append("    uint32_t m = (uint32_t)f->sacc;\n")
+                            .append("    uint32_t em = m ^ km;\n")
+                            .append("    uint32_t k1 = (uint32_t)kn_vm_next_key(f, b);\n")
+                            .append("    uint32_t t1 = kn_wb_enc_add32(ea, ka, em, km, k1);\n")
+                            .append("    uint32_t k2 = (uint32_t)kn_vm_next_key(f, d ^ 5u);\n")
+                            .append("    uint32_t t2 = kn_wb_enc_add32(t1, k1, eb, kb, k2);\n")
+                            .append("    uint64_t nk = kn_vm_next_key(f, d);\n")
+                            .append("    uint32_t er = kn_wb_enc_sub32(t2, k2, em, km, (uint32_t)nk);\n")
+                            .append("    kn_vm_store_enc_i(f, d, er, nk);\n");
+                }
+                out.append("}\n");
             }
             for (int al = 0; al < VmOp.SUB_I.aliases; al++) {
-                String expr = switch (al) {
-                    case 1 -> "kn_wb_sub32(va, vb)";
-                    case 2 -> "kn_mba2_sub32(va, vb, (f->cur_pc + 23u) & 63u)";
-                    default -> "kn_mba_sub32(va, vb, f->cur_pc & 63u)";
-                };
                 out.append("static KN_VM_NOINLINE KN_OBF_ATTR void ").append(handlerName(VmOp.SUB_I, al)).append("(KnVmFrame *f, uint32_t w0) {\n")
                         .append("    ").append(unpack(al, "d", "a", "b")).append('\n')
-                        .append("    uint32_t va = (uint32_t)kn_vm_get_i(f, a), vb = (uint32_t)kn_vm_get_i(f, b);\n")
-                        .append("    kn_vm_set_i(f, d, (jint)").append(expr).append(");\n")
-                        .append("}\n");
+                        .append("    uint32_t ea = (uint32_t)(uint64_t)f->regs[a].j, ka = (uint32_t)f->reg_k[a];\n")
+                        .append("    uint32_t eb = (uint32_t)(uint64_t)f->regs[b].j, kb = (uint32_t)f->reg_k[b];\n");
+                if (al == 0) {
+                    out.append("    uint64_t nk = kn_vm_next_key(f, d);\n")
+                            .append("    uint32_t er = kn_wb_enc_sub32(ea, ka, eb, kb, (uint32_t)nk);\n")
+                            .append("    kn_vm_store_enc_i(f, d, er, nk);\n");
+                } else if (al == 1) {
+                    out.append("    uint32_t km = (uint32_t)kn_vm_next_key(f, a);\n")
+                            .append("    uint32_t m = (uint32_t)f->sacc;\n")
+                            .append("    uint32_t em = m ^ km;\n")
+                            .append("    uint32_t k1 = (uint32_t)kn_vm_next_key(f, b);\n")
+                            .append("    uint32_t t1 = kn_wb_enc_sub32(ea, ka, em, km, k1);\n")
+                            .append("    uint32_t k2 = (uint32_t)kn_vm_next_key(f, d ^ 7u);\n")
+                            .append("    uint32_t t2 = kn_wb_enc_sub32(eb, kb, em, km, k2);\n")
+                            .append("    uint64_t nk = kn_vm_next_key(f, d);\n")
+                            .append("    uint32_t er = kn_wb_enc_sub32(t1, k1, t2, k2, (uint32_t)nk);\n")
+                            .append("    kn_vm_store_enc_i(f, d, er, nk);\n");
+                } else {
+                    out.append("    uint32_t km = (uint32_t)kn_vm_next_key(f, a);\n")
+                            .append("    uint32_t m = (uint32_t)f->sacc;\n")
+                            .append("    uint32_t em = m ^ km;\n")
+                            .append("    uint32_t k1 = (uint32_t)kn_vm_next_key(f, b);\n")
+                            .append("    uint32_t t1 = kn_wb_enc_add32(ea, ka, em, km, k1);\n")
+                            .append("    uint32_t k2 = (uint32_t)kn_vm_next_key(f, d ^ 9u);\n")
+                            .append("    uint32_t t2 = kn_wb_enc_add32(eb, kb, em, km, k2);\n")
+                            .append("    uint64_t nk = kn_vm_next_key(f, d);\n")
+                            .append("    uint32_t er = kn_wb_enc_sub32(t1, k1, t2, k2, (uint32_t)nk);\n")
+                            .append("    kn_vm_store_enc_i(f, d, er, nk);\n");
+                }
+                out.append("}\n");
             }
             for (int al = 0; al < VmOp.MUL_I.aliases; al++) {
                 String expr = switch (al) {
@@ -828,59 +894,94 @@ public final class NativeVmTranslator {
                         .append("}\n");
             }
             for (int al = 0; al < VmOp.AND_I.aliases; al++) {
-                String expr = al == 0 ? "kn_mba_and32(va, vb, f->cur_pc & 63u)" : "kn_wb_and32(va, vb)";
                 out.append("static KN_VM_NOINLINE KN_OBF_ATTR void ").append(handlerName(VmOp.AND_I, al)).append("(KnVmFrame *f, uint32_t w0) {\n")
                         .append("    ").append(unpack(al, "d", "a", "b")).append('\n')
-                        .append("    uint32_t va = (uint32_t)kn_vm_get_i(f, a), vb = (uint32_t)kn_vm_get_i(f, b);\n")
-                        .append("    kn_vm_set_i(f, d, (jint)").append(expr).append(");\n")
+                        .append("    uint32_t ea = (uint32_t)(uint64_t)f->regs[a].j, ka = (uint32_t)f->reg_k[a];\n")
+                        .append("    uint32_t eb = (uint32_t)(uint64_t)f->regs[b].j, kb = (uint32_t)f->reg_k[b];\n")
+                        .append("    uint64_t nk = kn_vm_next_key(f, d ^ ").append(al * 5 + 1).append("u);\n")
+                        .append("    uint32_t er = ").append(al == 0 ? "kn_wb_enc_and32(ea, ka, eb, kb, (uint32_t)nk)" : "kn_wb_enc_and32(eb, kb, ea, ka, (uint32_t)nk)").append(";\n")
+                        .append("    kn_vm_store_enc_i(f, d, er, nk);\n")
                         .append("}\n");
             }
             for (int al = 0; al < VmOp.OR_I.aliases; al++) {
-                String expr = al == 0 ? "kn_mba_or32(va, vb, f->cur_pc & 63u)" : "kn_wb_or32(va, vb)";
                 out.append("static KN_VM_NOINLINE KN_OBF_ATTR void ").append(handlerName(VmOp.OR_I, al)).append("(KnVmFrame *f, uint32_t w0) {\n")
                         .append("    ").append(unpack(al, "d", "a", "b")).append('\n')
-                        .append("    uint32_t va = (uint32_t)kn_vm_get_i(f, a), vb = (uint32_t)kn_vm_get_i(f, b);\n")
-                        .append("    kn_vm_set_i(f, d, (jint)").append(expr).append(");\n")
+                        .append("    uint32_t ea = (uint32_t)(uint64_t)f->regs[a].j, ka = (uint32_t)f->reg_k[a];\n")
+                        .append("    uint32_t eb = (uint32_t)(uint64_t)f->regs[b].j, kb = (uint32_t)f->reg_k[b];\n")
+                        .append("    uint64_t nk = kn_vm_next_key(f, d ^ ").append(al * 7 + 2).append("u);\n")
+                        .append("    uint32_t er = ").append(al == 0 ? "kn_wb_enc_or32(ea, ka, eb, kb, (uint32_t)nk)" : "kn_wb_enc_or32(eb, kb, ea, ka, (uint32_t)nk)").append(";\n")
+                        .append("    kn_vm_store_enc_i(f, d, er, nk);\n")
                         .append("}\n");
             }
             for (int al = 0; al < VmOp.XOR_I.aliases; al++) {
-                String expr = switch (al) {
-                    case 1 -> "kn_wb_xor32(va, vb)";
-                    case 2 -> "kn_mba2_xor32(va, vb, (f->cur_pc + 31u) & 63u)";
-                    default -> "kn_mba_xor32(va, vb, f->cur_pc & 63u)";
-                };
                 out.append("static KN_VM_NOINLINE KN_OBF_ATTR void ").append(handlerName(VmOp.XOR_I, al)).append("(KnVmFrame *f, uint32_t w0) {\n")
                         .append("    ").append(unpack(al, "d", "a", "b")).append('\n')
-                        .append("    uint32_t va = (uint32_t)kn_vm_get_i(f, a), vb = (uint32_t)kn_vm_get_i(f, b);\n")
-                        .append("    kn_vm_set_i(f, d, (jint)").append(expr).append(");\n")
-                        .append("}\n");
+                        .append("    uint32_t ea = (uint32_t)(uint64_t)f->regs[a].j, ka = (uint32_t)f->reg_k[a];\n")
+                        .append("    uint32_t eb = (uint32_t)(uint64_t)f->regs[b].j, kb = (uint32_t)f->reg_k[b];\n");
+                if (al == 0) {
+                    out.append("    uint64_t nk = kn_vm_next_key(f, d);\n")
+                            .append("    uint32_t er = kn_wb_enc_xor32(ea, ka, eb, kb, (uint32_t)nk);\n")
+                            .append("    kn_vm_store_enc_i(f, d, er, nk);\n");
+                } else if (al == 1) {
+                    out.append("    uint64_t nk = kn_vm_next_key(f, d ^ 11u);\n")
+                            .append("    uint32_t er = kn_wb_enc_xor32(eb, kb, ea, ka, (uint32_t)nk);\n")
+                            .append("    kn_vm_store_enc_i(f, d, er, nk);\n");
+                } else {
+                    out.append("    uint32_t km = (uint32_t)kn_vm_next_key(f, a);\n")
+                            .append("    uint32_t m = (uint32_t)f->sacc;\n")
+                            .append("    uint32_t em = m ^ km;\n")
+                            .append("    uint32_t k1 = (uint32_t)kn_vm_next_key(f, b);\n")
+                            .append("    uint32_t t1 = kn_wb_enc_xor32(ea, ka, em, km, k1);\n")
+                            .append("    uint32_t k2 = (uint32_t)kn_vm_next_key(f, d ^ 13u);\n")
+                            .append("    uint32_t t2 = kn_wb_enc_xor32(eb, kb, em, km, k2);\n")
+                            .append("    uint64_t nk = kn_vm_next_key(f, d);\n")
+                            .append("    uint32_t er = kn_wb_enc_xor32(t1, k1, t2, k2, (uint32_t)nk);\n")
+                            .append("    kn_vm_store_enc_i(f, d, er, nk);\n");
+                }
+                out.append("}\n");
             }
             for (int al = 0; al < VmOp.IINC.aliases; al++) {
-                String expr = switch (al) {
-                    case 1 -> "kn_wb_add32(vd, inc)";
-                    case 2 -> "kn_mba2_add32(vd, inc, (f->cur_pc + 37u) & 63u)";
-                    default -> "kn_mba_add32(vd, inc, f->cur_pc & 63u)";
-                };
                 out.append("static KN_VM_NOINLINE void ").append(handlerName(VmOp.IINC, al)).append("(KnVmFrame *f, uint32_t w0) {\n")
                         .append("    ").append(unpack(al, "d", null, null)).append('\n')
                         .append("    uint32_t inc = kn_vm_fetch(f);\n")
-                        .append("    uint32_t vd = (uint32_t)kn_vm_get_i(f, d);\n")
-                        .append("    kn_vm_set_i(f, d, (jint)").append(expr).append(");\n")
+                        .append("    uint32_t ed = (uint32_t)(uint64_t)f->regs[d].j, kd = (uint32_t)f->reg_k[d];\n")
+                        .append("    uint32_t ki = (uint32_t)kn_vm_next_key(f, d ^ ").append(al * 3 + 17).append("u);\n")
+                        .append("    uint64_t nk = kn_vm_next_key(f, d);\n")
+                        .append("    uint32_t er = kn_wb_enc_add32(ed, kd, inc ^ ki, ki, (uint32_t)nk);\n")
+                        .append("    kn_vm_store_enc_i(f, d, er, nk);\n")
                         .append("}\n");
             }
             for (int al = 0; al < VmOp.ADD_L.aliases; al++) {
-                String fn = al == 0 ? "kn_mba_add64" : "kn_mba2_add64";
                 out.append("static KN_VM_NOINLINE KN_OBF_ATTR void ").append(handlerName(VmOp.ADD_L, al)).append("(KnVmFrame *f, uint32_t w0) {\n")
                         .append("    ").append(unpack(al, "d", "a", "b")).append('\n')
-                        .append("    kn_vm_set_j(f, d, (jlong)").append(fn).append("((uint64_t)kn_vm_get_j(f, a), (uint64_t)kn_vm_get_j(f, b), f->cur_pc & 63u));\n")
+                        .append("    uint64_t ea = (uint64_t)f->regs[a].j, ka = f->reg_k[a];\n")
+                        .append("    uint64_t eb = (uint64_t)f->regs[b].j, kb = f->reg_k[b];\n")
+                        .append("    uint64_t nk = kn_vm_next_key(f, d ^ ").append(al * 5 + 3).append("u);\n")
+                        .append("    uint64_t er = ").append(al == 0 ? "kn_wb_enc_add64(ea, ka, eb, kb, nk)" : "kn_wb_enc_add64(eb, kb, ea, ka, nk)").append(";\n")
+                        .append("    kn_vm_store_enc_j(f, d, er, nk);\n")
                         .append("}\n");
             }
             for (int al = 0; al < VmOp.SUB_L.aliases; al++) {
-                String fn = al == 0 ? "kn_mba_sub64" : "kn_mba2_sub64";
                 out.append("static KN_VM_NOINLINE KN_OBF_ATTR void ").append(handlerName(VmOp.SUB_L, al)).append("(KnVmFrame *f, uint32_t w0) {\n")
                         .append("    ").append(unpack(al, "d", "a", "b")).append('\n')
-                        .append("    kn_vm_set_j(f, d, (jlong)").append(fn).append("((uint64_t)kn_vm_get_j(f, a), (uint64_t)kn_vm_get_j(f, b), f->cur_pc & 63u));\n")
-                        .append("}\n");
+                        .append("    uint64_t ea = (uint64_t)f->regs[a].j, ka = f->reg_k[a];\n")
+                        .append("    uint64_t eb = (uint64_t)f->regs[b].j, kb = f->reg_k[b];\n");
+                if (al == 0) {
+                    out.append("    uint64_t nk = kn_vm_next_key(f, d);\n")
+                            .append("    uint64_t er = kn_wb_enc_sub64(ea, ka, eb, kb, nk);\n")
+                            .append("    kn_vm_store_enc_j(f, d, er, nk);\n");
+                } else {
+                    out.append("    uint64_t km = kn_vm_next_key(f, a);\n")
+                            .append("    uint64_t m = f->sacc, em = m ^ km;\n")
+                            .append("    uint64_t k1 = kn_vm_next_key(f, b);\n")
+                            .append("    uint64_t t1 = kn_wb_enc_add64(ea, ka, em, km, k1);\n")
+                            .append("    uint64_t k2 = kn_vm_next_key(f, d ^ 19u);\n")
+                            .append("    uint64_t t2 = kn_wb_enc_add64(eb, kb, em, km, k2);\n")
+                            .append("    uint64_t nk = kn_vm_next_key(f, d);\n")
+                            .append("    uint64_t er = kn_wb_enc_sub64(t1, k1, t2, k2, nk);\n")
+                            .append("    kn_vm_store_enc_j(f, d, er, nk);\n");
+                }
+                out.append("}\n");
             }
             for (int al = 0; al < VmOp.MUL_L.aliases; al++) {
                 out.append("static KN_VM_NOINLINE void ").append(handlerName(VmOp.MUL_L, al)).append("(KnVmFrame *f, uint32_t w0) {\n")
@@ -926,18 +1027,25 @@ public final class NativeVmTranslator {
                     .append("}\n")
                     .append("static KN_VM_NOINLINE void kn_vm_h_and_l(KnVmFrame *f, uint32_t w0) {\n")
                     .append("    uint32_t d = (w0 >> 8) & 0xFFu, a = (w0 >> 16) & 0xFFu, b = (w0 >> 24) & 0xFFu;\n")
-                    .append("    kn_vm_set_j(f, d, kn_vm_get_j(f, a) & kn_vm_get_j(f, b));\n")
+                    .append("    uint64_t ea = (uint64_t)f->regs[a].j, ka = f->reg_k[a], eb = (uint64_t)f->regs[b].j, kb = f->reg_k[b];\n")
+                    .append("    uint64_t nk = kn_vm_next_key(f, d);\n")
+                    .append("    kn_vm_store_enc_j(f, d, kn_wb_enc_and64(ea, ka, eb, kb, nk), nk);\n")
                     .append("}\n")
                     .append("static KN_VM_NOINLINE void kn_vm_h_or_l(KnVmFrame *f, uint32_t w0) {\n")
                     .append("    uint32_t d = (w0 >> 8) & 0xFFu, a = (w0 >> 16) & 0xFFu, b = (w0 >> 24) & 0xFFu;\n")
-                    .append("    kn_vm_set_j(f, d, kn_vm_get_j(f, a) | kn_vm_get_j(f, b));\n")
+                    .append("    uint64_t ea = (uint64_t)f->regs[a].j, ka = f->reg_k[a], eb = (uint64_t)f->regs[b].j, kb = f->reg_k[b];\n")
+                    .append("    uint64_t nk = kn_vm_next_key(f, d);\n")
+                    .append("    kn_vm_store_enc_j(f, d, kn_wb_enc_or64(ea, ka, eb, kb, nk), nk);\n")
                     .append("}\n");
 
             for (int al = 0; al < VmOp.XOR_L.aliases; al++) {
-                String fn = al == 0 ? "kn_mba_xor64" : "kn_mba2_xor64";
                 out.append("static KN_VM_NOINLINE KN_OBF_ATTR void ").append(handlerName(VmOp.XOR_L, al)).append("(KnVmFrame *f, uint32_t w0) {\n")
                         .append("    ").append(unpack(al, "d", "a", "b")).append('\n')
-                        .append("    kn_vm_set_j(f, d, (jlong)").append(fn).append("((uint64_t)kn_vm_get_j(f, a), (uint64_t)kn_vm_get_j(f, b), f->cur_pc & 63u));\n")
+                        .append("    uint64_t ea = (uint64_t)f->regs[a].j, ka = f->reg_k[a];\n")
+                        .append("    uint64_t eb = (uint64_t)f->regs[b].j, kb = f->reg_k[b];\n")
+                        .append("    uint64_t nk = kn_vm_next_key(f, d ^ ").append(al * 7 + 5).append("u);\n")
+                        .append("    uint64_t er = ").append(al == 0 ? "kn_wb_enc_xor64(ea, ka, eb, kb, nk)" : "kn_wb_enc_xor64(eb, kb, ea, ka, nk)").append(";\n")
+                        .append("    kn_vm_store_enc_j(f, d, er, nk);\n")
                         .append("}\n");
             }
 
@@ -1382,14 +1490,17 @@ public final class NativeVmTranslator {
                         .append("}\n");
             }
             for (int al = 0; al < VmOp.ADD_XOR.aliases; al++) {
-                String addE = al == 1 ? "kn_wb_add32(va, vb)" : (al == 2 ? "kn_mba2_add32(va, vb, f->cur_pc & 63u)" : "kn_mba_add32(va, vb, f->cur_pc & 63u)");
-                String xorE = al == 1 ? "kn_wb_xor32(s, vc)" : (al == 2 ? "kn_mba2_xor32(s, vc, (f->cur_pc + 17u) & 63u)" : "kn_mba_xor32(s, vc, (f->cur_pc + 17u) & 63u)");
                 out.append("static KN_VM_NOINLINE KN_OBF_ATTR void ").append(handlerName(VmOp.ADD_XOR, al)).append("(KnVmFrame *f, uint32_t w0) {\n")
                         .append("    ").append(unpack(al, "d", "a", "b")).append('\n')
                         .append("    uint32_t c = kn_vm_fetch(f) & 0xFFu;\n")
-                        .append("    uint32_t va = (uint32_t)kn_vm_get_i(f, a), vb = (uint32_t)kn_vm_get_i(f, b), vc = (uint32_t)kn_vm_get_i(f, c);\n")
-                        .append("    uint32_t s = ").append(addE).append(";\n")
-                        .append("    kn_vm_set_i(f, d, (jint)").append(xorE).append(");\n")
+                        .append("    uint32_t ea = (uint32_t)(uint64_t)f->regs[a].j, ka = (uint32_t)f->reg_k[a];\n")
+                        .append("    uint32_t eb = (uint32_t)(uint64_t)f->regs[b].j, kb = (uint32_t)f->reg_k[b];\n")
+                        .append("    uint32_t ec = (uint32_t)(uint64_t)f->regs[c].j, kc = (uint32_t)f->reg_k[c];\n")
+                        .append("    uint32_t km = (uint32_t)kn_vm_next_key(f, a ^ ").append(al * 3 + 1).append("u);\n")
+                        .append("    uint32_t es = ").append(al == 1 ? "kn_wb_enc_add32(eb, kb, ea, ka, km)" : "kn_wb_enc_add32(ea, ka, eb, kb, km)").append(";\n")
+                        .append("    uint64_t nk = kn_vm_next_key(f, d);\n")
+                        .append("    uint32_t er = ").append(al == 2 ? "kn_wb_enc_xor32(ec, kc, es, km, (uint32_t)nk)" : "kn_wb_enc_xor32(es, km, ec, kc, (uint32_t)nk)").append(";\n")
+                        .append("    kn_vm_store_enc_i(f, d, er, nk);\n")
                         .append("}\n");
             }
             for (int al = 0; al < VmOp.XOR_ROTL.aliases; al++) {

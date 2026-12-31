@@ -318,7 +318,17 @@ public final class NativeMethodTranslator {
             }
             this.currentBlock = null;
             this.out = mainOut;
-            this.flow.emitPrologueAndDispatch(this.out, popDefaultReturn(), bodies);
+            List<String> intArgExprs = new ArrayList<>();
+            for (int idx = 0; idx < this.arguments.length; idx++) {
+                int sort = this.arguments[idx].getSort();
+                if (sort == Type.LONG) {
+                    intArgExprs.add("(uint64_t)arg" + idx);
+                } else if (sort == Type.INT || sort == Type.SHORT || sort == Type.CHAR
+                        || sort == Type.BYTE || sort == Type.BOOLEAN) {
+                    intArgExprs.add("(uint64_t)(uint32_t)arg" + idx);
+                }
+            }
+            this.flow.emitPrologueAndDispatch(this.out, popDefaultReturn(), bodies, intArgExprs);
         } else {
             int size = this.method.instructions.size();
             for (int index = 0; index < size; index++) {

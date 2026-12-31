@@ -248,6 +248,8 @@ class KiwiNativeTest {
         assertTrue(c.contains("kn_bij32_twin("));
         assertFalse(c.contains("kn_bij32_inv("));
         assertTrue(c.contains("kn_flow_mask"));
+        assertTrue(c.contains("_pacc"));
+        assertTrue(c.contains("kn_sbox_arx64("));
         assertTrue(c.contains("INT32_MIN"));
         assertTrue(c.contains("PushLocalFrame"));
         assertTrue(c.contains("!= NULL && _c != NULL && (*env)->IsInstanceOf"));
@@ -264,6 +266,11 @@ class KiwiNativeTest {
         assertFalse(rtC.contains("85EBCA6B"), "Native runtime must not emit textbook Murmur constant");
         assertTrue(rtC.contains("kn_wb_xor[256]"));
         assertTrue(rtC.contains("kn_wb_add[512]"));
+        assertTrue(rtC.contains("kn_sbox_s0[256]"));
+        assertTrue(rtC.contains("kn_sbox_s1[256]"));
+        assertTrue(rtC.contains("kn_wb_enc_add32("));
+        assertTrue(rtC.contains("kn_wb_enc_xor64("));
+        assertTrue(rtC.contains("_ms[_si]"));
         assertTrue(rtC.contains("kn_mba2_add32"));
         assertTrue(rtC.contains("kn_bij32_twin"));
     }

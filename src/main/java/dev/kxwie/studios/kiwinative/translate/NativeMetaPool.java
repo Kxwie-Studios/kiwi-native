@@ -102,6 +102,8 @@ public final class NativeMetaPool {
     private final byte[] wbAnd = new byte[256];
     private final byte[] wbOr = new byte[256];
     private final byte[] wbAdd = new byte[512];
+    private final byte[] sboxS0 = new byte[256];
+    private final byte[] sboxS1 = new byte[256];
 
     private final String mba1Add32;
     private final String mba1Sub32;
@@ -238,6 +240,22 @@ public final class NativeMetaPool {
                     this.wbAdd[idx] = (byte) ((((cout << 4) | (nib ^ omAdd)) ^ em) & 0xFF);
                 }
             }
+        }
+
+        int[] perm = new int[256];
+        for (int i = 0; i < 256; i++) {
+            perm[i] = i;
+        }
+        for (int i = 255; i > 0; i--) {
+            int j = this.rng.nextInt(i + 1);
+            int tmp = perm[i];
+            perm[i] = perm[j];
+            perm[j] = tmp;
+        }
+        for (int i = 0; i < 256; i++) {
+            int m = this.rng.nextInt(256);
+            this.sboxS0[i] = (byte) (m & 0xFF);
+            this.sboxS1[i] = (byte) ((perm[i] ^ m) & 0xFF);
         }
 
         Random mbaRng = new Random(this.rng.nextLong());
@@ -478,7 +496,23 @@ public final class NativeMetaPool {
             appendMbaTerm(sb, terms.get(i), is64, suf);
         }
         sb.append(";\n");
-        sb.append("    return ").append(bar).append("(p0) + ").append(bar).append("(p1);\n");
+        if (is64) {
+            long slotSalt = randomOdd64(r);
+            long memMask = randomOdd64(r);
+            sb.append("    volatile uint64_t _ms[4];\n")
+                    .append("    uint32_t _si = (uint32_t)((bz ^ 0x").append(Long.toHexString(slotSalt)).append("ULL) & 3ULL);\n")
+                    .append("    _ms[_si] = p0 ^ 0x").append(Long.toHexString(memMask)).append("ULL;\n")
+                    .append("    uint64_t _p0r = _ms[_si] ^ 0x").append(Long.toHexString(memMask)).append("ULL;\n")
+                    .append("    return ").append(bar).append("(_p0r) + ").append(bar).append("(p1);\n");
+        } else {
+            int slotSalt = randomOdd32(r);
+            int memMask = randomOdd32(r);
+            sb.append("    volatile uint32_t _ms[4];\n")
+                    .append("    uint32_t _si = (bz ^ ").append(Integer.toUnsignedString(slotSalt)).append("u) & 3u;\n")
+                    .append("    _ms[_si] = p0 ^ ").append(Integer.toUnsignedString(memMask)).append("u;\n")
+                    .append("    uint32_t _p0r = _ms[_si] ^ ").append(Integer.toUnsignedString(memMask)).append("u;\n")
+                    .append("    return ").append(bar).append("(_p0r) + ").append(bar).append("(p1);\n");
+        }
         return sb.toString();
     }
 
@@ -776,6 +810,9 @@ public final class NativeMetaPool {
         for (int i = 0; i < 512; i++) {
             h = mix64(h ^ (this.wbAdd[i] & 0xFFL) ^ ((long) i << 40));
         }
+        for (int i = 0; i < 256; i++) {
+            h = mix64(h ^ (this.sboxS0[i] & 0xFFL) ^ ((long) (this.sboxS1[i] & 0xFF) << 8) ^ ((long) i << 48));
+        }
         return h;
     }
 
@@ -954,6 +991,146 @@ public final class NativeMetaPool {
                 .append("    }\n")
                 .append("    return out;\n")
                 .append("}\n")
+                .append("static inline uint64_t kn_sbox_arx64(uint64_t x, uint64_t salt, uint64_t mul, uint32_t rot) {\n")
+                .append("    uint64_t v = (x + salt) * (mul | 1ULL);\n")
+                .append("    uint32_t r = (rot % 53u) + 5u;\n")
+                .append("    v ^= (v << r) | (v >> (64u - r));\n")
+                .append("    uint32_t i0 = (uint32_t)(v & 0xFFu);\n")
+                .append("    uint32_t i1 = (uint32_t)((v >> 24) & 0xFFu);\n")
+                .append("    uint64_t s0 = (uint64_t)(uint8_t)(kn_sbox_s0[i0] ^ kn_sbox_s1[i0]);\n")
+                .append("    uint64_t s1 = (uint64_t)(uint8_t)(kn_sbox_s0[i1] ^ kn_sbox_s1[i1]);\n")
+                .append("    return kn_bar64((v ^ (v >> 19)) ^ (s0 << 11) ^ (s1 << 43));\n")
+                .append("}\n")
+                .append("static inline uint32_t kn_wb_enc_xor32(uint32_t ea, uint32_t ka, uint32_t eb, uint32_t kb, uint32_t knew) {\n")
+                .append("    uint32_t wbs = kn_bar32((uint32_t)kn_rt_shares[").append(this.wbShareSlot).append("]);\n")
+                .append("    uint32_t ia = wbs & 0xFu, ib = (wbs >> 4) & 0xFu, om = (wbs >> 8) & 0xFu, em = (wbs >> 24) & 0xFFu;\n")
+                .append("    uint32_t out = 0u;\n")
+                .append("    for (uint32_t sh = 0u; sh < 32u; sh += 4u) {\n")
+                .append("        uint32_t ma = ((ka >> sh) & 0xFu) ^ ia, mb = ((kb >> sh) & 0xFu) ^ ib;\n")
+                .append("        uint32_t na = ((ea >> sh) & 0xFu) ^ ma, nb = ((eb >> sh) & 0xFu) ^ mb;\n")
+                .append("        uint32_t mo = ((knew >> sh) & 0xFu) ^ om ^ (em & 0xFu);\n")
+                .append("        out |= ((((uint32_t)kn_wb_xor[(na << 4) | nb] ^ mo) & 0xFu) << sh);\n")
+                .append("    }\n")
+                .append("    return out;\n")
+                .append("}\n")
+                .append("static inline uint32_t kn_wb_enc_and32(uint32_t ea, uint32_t ka, uint32_t eb, uint32_t kb, uint32_t knew) {\n")
+                .append("    uint32_t wbs = kn_bar32((uint32_t)kn_rt_shares[").append(this.wbShareSlot).append("]);\n")
+                .append("    uint32_t ia = wbs & 0xFu, ib = (wbs >> 4) & 0xFu, om = (wbs >> 12) & 0xFu, em = (wbs >> 24) & 0xFFu;\n")
+                .append("    uint32_t out = 0u;\n")
+                .append("    for (uint32_t sh = 0u; sh < 32u; sh += 4u) {\n")
+                .append("        uint32_t ma = ((ka >> sh) & 0xFu) ^ ia, mb = ((kb >> sh) & 0xFu) ^ ib;\n")
+                .append("        uint32_t na = ((ea >> sh) & 0xFu) ^ ma, nb = ((eb >> sh) & 0xFu) ^ mb;\n")
+                .append("        uint32_t mo = ((knew >> sh) & 0xFu) ^ om ^ (em & 0xFu);\n")
+                .append("        out |= ((((uint32_t)kn_wb_and[(na << 4) | nb] ^ mo) & 0xFu) << sh);\n")
+                .append("    }\n")
+                .append("    return out;\n")
+                .append("}\n")
+                .append("static inline uint32_t kn_wb_enc_or32(uint32_t ea, uint32_t ka, uint32_t eb, uint32_t kb, uint32_t knew) {\n")
+                .append("    uint32_t wbs = kn_bar32((uint32_t)kn_rt_shares[").append(this.wbShareSlot).append("]);\n")
+                .append("    uint32_t ia = wbs & 0xFu, ib = (wbs >> 4) & 0xFu, om = (wbs >> 16) & 0xFu, em = (wbs >> 24) & 0xFFu;\n")
+                .append("    uint32_t out = 0u;\n")
+                .append("    for (uint32_t sh = 0u; sh < 32u; sh += 4u) {\n")
+                .append("        uint32_t ma = ((ka >> sh) & 0xFu) ^ ia, mb = ((kb >> sh) & 0xFu) ^ ib;\n")
+                .append("        uint32_t na = ((ea >> sh) & 0xFu) ^ ma, nb = ((eb >> sh) & 0xFu) ^ mb;\n")
+                .append("        uint32_t mo = ((knew >> sh) & 0xFu) ^ om ^ (em & 0xFu);\n")
+                .append("        out |= ((((uint32_t)kn_wb_or[(na << 4) | nb] ^ mo) & 0xFu) << sh);\n")
+                .append("    }\n")
+                .append("    return out;\n")
+                .append("}\n")
+                .append("static inline uint32_t kn_wb_enc_add32(uint32_t ea, uint32_t ka, uint32_t eb, uint32_t kb, uint32_t knew) {\n")
+                .append("    uint32_t wbs = kn_bar32((uint32_t)kn_rt_shares[").append(this.wbShareSlot).append("]);\n")
+                .append("    uint32_t ia = wbs & 0xFu, ib = (wbs >> 4) & 0xFu, om = (wbs >> 20) & 0xFu, em = (wbs >> 24) & 0xFFu;\n")
+                .append("    uint32_t c = 0u, out = 0u;\n")
+                .append("    for (uint32_t sh = 0u; sh < 32u; sh += 4u) {\n")
+                .append("        uint32_t ma = ((ka >> sh) & 0xFu) ^ ia, mb = ((kb >> sh) & 0xFu) ^ ib;\n")
+                .append("        uint32_t na = ((ea >> sh) & 0xFu) ^ ma, nb = ((eb >> sh) & 0xFu) ^ mb;\n")
+                .append("        uint32_t tbl = (uint32_t)kn_wb_add[((c ^ (ia & 1u)) << 8) | (na << 4) | nb];\n")
+                .append("        uint32_t mo = ((knew >> sh) & 0xFu) ^ om ^ (em & 0xFu);\n")
+                .append("        c = ((tbl ^ em) >> 4) & 1u;\n")
+                .append("        out |= (((tbl ^ mo) & 0xFu) << sh);\n")
+                .append("    }\n")
+                .append("    return out;\n")
+                .append("}\n")
+                .append("static inline uint32_t kn_wb_enc_sub32(uint32_t ea, uint32_t ka, uint32_t eb, uint32_t kb, uint32_t knew) {\n")
+                .append("    uint32_t wbs = kn_bar32((uint32_t)kn_rt_shares[").append(this.wbShareSlot).append("]);\n")
+                .append("    uint32_t ia = wbs & 0xFu, ib = (wbs >> 4) & 0xFu, om = (wbs >> 20) & 0xFu, em = (wbs >> 24) & 0xFFu;\n")
+                .append("    uint32_t nkb = ~kb, c = 1u, out = 0u;\n")
+                .append("    for (uint32_t sh = 0u; sh < 32u; sh += 4u) {\n")
+                .append("        uint32_t ma = ((ka >> sh) & 0xFu) ^ ia, mb = ((nkb >> sh) & 0xFu) ^ ib;\n")
+                .append("        uint32_t na = ((ea >> sh) & 0xFu) ^ ma, nb = ((eb >> sh) & 0xFu) ^ mb;\n")
+                .append("        uint32_t tbl = (uint32_t)kn_wb_add[((c ^ (ia & 1u)) << 8) | (na << 4) | nb];\n")
+                .append("        uint32_t mo = ((knew >> sh) & 0xFu) ^ om ^ (em & 0xFu);\n")
+                .append("        c = ((tbl ^ em) >> 4) & 1u;\n")
+                .append("        out |= (((tbl ^ mo) & 0xFu) << sh);\n")
+                .append("    }\n")
+                .append("    return out;\n")
+                .append("}\n")
+                .append("static inline uint64_t kn_wb_enc_xor64(uint64_t ea, uint64_t ka, uint64_t eb, uint64_t kb, uint64_t knew) {\n")
+                .append("    uint32_t wbs = kn_bar32((uint32_t)kn_rt_shares[").append(this.wbShareSlot).append("]);\n")
+                .append("    uint32_t ia = wbs & 0xFu, ib = (wbs >> 4) & 0xFu, om = (wbs >> 8) & 0xFu, em = (wbs >> 24) & 0xFFu;\n")
+                .append("    uint64_t out = 0ULL;\n")
+                .append("    for (uint32_t sh = 0u; sh < 64u; sh += 4u) {\n")
+                .append("        uint32_t ma = ((uint32_t)(ka >> sh) & 0xFu) ^ ia, mb = ((uint32_t)(kb >> sh) & 0xFu) ^ ib;\n")
+                .append("        uint32_t na = ((uint32_t)(ea >> sh) & 0xFu) ^ ma, nb = ((uint32_t)(eb >> sh) & 0xFu) ^ mb;\n")
+                .append("        uint32_t mo = ((uint32_t)(knew >> sh) & 0xFu) ^ om ^ (em & 0xFu);\n")
+                .append("        out |= ((uint64_t)(((uint32_t)kn_wb_xor[(na << 4) | nb] ^ mo) & 0xFu) << sh);\n")
+                .append("    }\n")
+                .append("    return out;\n")
+                .append("}\n")
+                .append("static inline uint64_t kn_wb_enc_and64(uint64_t ea, uint64_t ka, uint64_t eb, uint64_t kb, uint64_t knew) {\n")
+                .append("    uint32_t wbs = kn_bar32((uint32_t)kn_rt_shares[").append(this.wbShareSlot).append("]);\n")
+                .append("    uint32_t ia = wbs & 0xFu, ib = (wbs >> 4) & 0xFu, om = (wbs >> 12) & 0xFu, em = (wbs >> 24) & 0xFFu;\n")
+                .append("    uint64_t out = 0ULL;\n")
+                .append("    for (uint32_t sh = 0u; sh < 64u; sh += 4u) {\n")
+                .append("        uint32_t ma = ((uint32_t)(ka >> sh) & 0xFu) ^ ia, mb = ((uint32_t)(kb >> sh) & 0xFu) ^ ib;\n")
+                .append("        uint32_t na = ((uint32_t)(ea >> sh) & 0xFu) ^ ma, nb = ((uint32_t)(eb >> sh) & 0xFu) ^ mb;\n")
+                .append("        uint32_t mo = ((uint32_t)(knew >> sh) & 0xFu) ^ om ^ (em & 0xFu);\n")
+                .append("        out |= ((uint64_t)(((uint32_t)kn_wb_and[(na << 4) | nb] ^ mo) & 0xFu) << sh);\n")
+                .append("    }\n")
+                .append("    return out;\n")
+                .append("}\n")
+                .append("static inline uint64_t kn_wb_enc_or64(uint64_t ea, uint64_t ka, uint64_t eb, uint64_t kb, uint64_t knew) {\n")
+                .append("    uint32_t wbs = kn_bar32((uint32_t)kn_rt_shares[").append(this.wbShareSlot).append("]);\n")
+                .append("    uint32_t ia = wbs & 0xFu, ib = (wbs >> 4) & 0xFu, om = (wbs >> 16) & 0xFu, em = (wbs >> 24) & 0xFFu;\n")
+                .append("    uint64_t out = 0ULL;\n")
+                .append("    for (uint32_t sh = 0u; sh < 64u; sh += 4u) {\n")
+                .append("        uint32_t ma = ((uint32_t)(ka >> sh) & 0xFu) ^ ia, mb = ((uint32_t)(kb >> sh) & 0xFu) ^ ib;\n")
+                .append("        uint32_t na = ((uint32_t)(ea >> sh) & 0xFu) ^ ma, nb = ((uint32_t)(eb >> sh) & 0xFu) ^ mb;\n")
+                .append("        uint32_t mo = ((uint32_t)(knew >> sh) & 0xFu) ^ om ^ (em & 0xFu);\n")
+                .append("        out |= ((uint64_t)(((uint32_t)kn_wb_or[(na << 4) | nb] ^ mo) & 0xFu) << sh);\n")
+                .append("    }\n")
+                .append("    return out;\n")
+                .append("}\n")
+                .append("static inline uint64_t kn_wb_enc_add64(uint64_t ea, uint64_t ka, uint64_t eb, uint64_t kb, uint64_t knew) {\n")
+                .append("    uint32_t wbs = kn_bar32((uint32_t)kn_rt_shares[").append(this.wbShareSlot).append("]);\n")
+                .append("    uint32_t ia = wbs & 0xFu, ib = (wbs >> 4) & 0xFu, om = (wbs >> 20) & 0xFu, em = (wbs >> 24) & 0xFFu;\n")
+                .append("    uint32_t c = 0u;\n")
+                .append("    uint64_t out = 0ULL;\n")
+                .append("    for (uint32_t sh = 0u; sh < 64u; sh += 4u) {\n")
+                .append("        uint32_t ma = ((uint32_t)(ka >> sh) & 0xFu) ^ ia, mb = ((uint32_t)(kb >> sh) & 0xFu) ^ ib;\n")
+                .append("        uint32_t na = ((uint32_t)(ea >> sh) & 0xFu) ^ ma, nb = ((uint32_t)(eb >> sh) & 0xFu) ^ mb;\n")
+                .append("        uint32_t tbl = (uint32_t)kn_wb_add[((c ^ (ia & 1u)) << 8) | (na << 4) | nb];\n")
+                .append("        uint32_t mo = ((uint32_t)(knew >> sh) & 0xFu) ^ om ^ (em & 0xFu);\n")
+                .append("        c = ((tbl ^ em) >> 4) & 1u;\n")
+                .append("        out |= ((uint64_t)((tbl ^ mo) & 0xFu) << sh);\n")
+                .append("    }\n")
+                .append("    return out;\n")
+                .append("}\n")
+                .append("static inline uint64_t kn_wb_enc_sub64(uint64_t ea, uint64_t ka, uint64_t eb, uint64_t kb, uint64_t knew) {\n")
+                .append("    uint32_t wbs = kn_bar32((uint32_t)kn_rt_shares[").append(this.wbShareSlot).append("]);\n")
+                .append("    uint32_t ia = wbs & 0xFu, ib = (wbs >> 4) & 0xFu, om = (wbs >> 20) & 0xFu, em = (wbs >> 24) & 0xFFu;\n")
+                .append("    uint64_t nkb = ~kb, out = 0ULL;\n")
+                .append("    uint32_t c = 1u;\n")
+                .append("    for (uint32_t sh = 0u; sh < 64u; sh += 4u) {\n")
+                .append("        uint32_t ma = ((uint32_t)(ka >> sh) & 0xFu) ^ ia, mb = ((uint32_t)(nkb >> sh) & 0xFu) ^ ib;\n")
+                .append("        uint32_t na = ((uint32_t)(ea >> sh) & 0xFu) ^ ma, nb = ((uint32_t)(eb >> sh) & 0xFu) ^ mb;\n")
+                .append("        uint32_t tbl = (uint32_t)kn_wb_add[((c ^ (ia & 1u)) << 8) | (na << 4) | nb];\n")
+                .append("        uint32_t mo = ((uint32_t)(knew >> sh) & 0xFu) ^ om ^ (em & 0xFu);\n")
+                .append("        c = ((tbl ^ em) >> 4) & 1u;\n")
+                .append("        out |= ((uint64_t)((tbl ^ mo) & 0xFu) << sh);\n")
+                .append("    }\n")
+                .append("    return out;\n")
+                .append("}\n")
                 .append("static inline uint32_t kn_mba_add32(uint32_t x, uint32_t y, uint32_t s) {\n").append(this.mba1Add32).append("}\n")
                 .append("static inline uint32_t kn_mba_sub32(uint32_t x, uint32_t y, uint32_t s) {\n").append(this.mba1Sub32).append("}\n")
                 .append("static inline uint32_t kn_mba_xor32(uint32_t x, uint32_t y, uint32_t s) {\n").append(this.mba1Xor32).append("}\n")
@@ -1079,6 +1256,8 @@ public final class NativeMetaPool {
         emitByteArray(out, lk + "const uint8_t kn_wb_and[256]", this.wbAnd);
         emitByteArray(out, lk + "const uint8_t kn_wb_or[256]", this.wbOr);
         emitByteArray(out, lk + "const uint8_t kn_wb_add[512]", this.wbAdd);
+        emitByteArray(out, lk + "const uint8_t kn_sbox_s0[256]", this.sboxS0);
+        emitByteArray(out, lk + "const uint8_t kn_sbox_s1[256]", this.sboxS1);
 
         if (isStaticLinkage) {
             out.append(emitInlineHelpers(true));

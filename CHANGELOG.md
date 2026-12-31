@@ -1,5 +1,16 @@
 # Changelog
 
+## v2.1.0
+
+### Added
+- **2-share 256-byte `.rdata` S-box and `kn_sbox_arx64` (`NativeMetaPool`, `Rewriter`)**: Emits per-build Fisher-Yates masked S-box shares (`kn_sbox_s0[256]`, `kn_sbox_s1[256]`) hashed directly into `kn_rdata_hash` and paired with a 64-bit ARX + dual-S-box round helper (`kn_sbox_arx64`) exported cleanly across multi-TU builds.
+- **Input-entangled `_pacc` CFF evolution (`CNonlinearFlowObfuscator`, `NativeMethodTranslator`)**: Seeds a 64-bit `_pacc` accumulator from live integer/long JNI arguments through 4 rounds of `kn_sbox_arx64`, masking `_st ^ (uint32_t)_pacc` and advancing `_pacc` on every transition, branchless step, and decoy path.
+- **Zero-unmasking encoded-domain VM ALU (`NativeMetaPool`, `NativeVmTranslator`)**: Added `kn_wb_enc_xor32/64`, `kn_wb_enc_and32/64`, `kn_wb_enc_or32/64`, `kn_wb_enc_add32/64`, and `kn_wb_enc_sub32/64` operating directly on masked pairs `(ea, ka, eb, kb, knew)` without materializing plaintext operands or results in registers. Added input-entangled `uint64_t sacc` to `KnVmFrame`, per-step `kn_vm_next_key`, and routed all aliases of `ADD_I`, `SUB_I`, `XOR_I`, `AND_I`, `OR_I`, `IINC`, `ADD_L`, `SUB_L`, `XOR_L`, `AND_L`, `OR_L`, and `ADD_XOR` through encoded-domain nibble evaluation with distinct blinded-mask variants per alias.
+- **Aliased volatile scratchpad bounces in C MBA (`NativeMetaPool`)**: Added a 4-slot volatile stack scratchpad `_ms[(bz ^ slotSalt) & 3]` XOR-masked with a per-build mask at the midpoint of synthesized 32-bit and 64-bit 3-variable MBA helpers to break pure-SSA linear MBA simplifiers.
+
+### Fixed
+- **macOS CI runner**: Updated `.github/workflows/ci-macos.yml` from `macos-14` to `macos-15`.
+
 ## v2.0.0
 
 ### Added
