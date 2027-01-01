@@ -31,6 +31,10 @@ public final class KiwiNativeLoader extends InputStream {
 
     private static native void __knBoot(Class<?> target, long token, byte[] selfImage);
 
+    public static native long __knGateP(int slot, long a0, long a1);
+
+    public static native Object __knGateG(int slot, long[] prims, Object[] refs);
+
     public static void bind(Class<?> target, long token) {
         __knBoot(target, token, null);
     }
@@ -383,8 +387,35 @@ public final class KiwiNativeLoader extends InputStream {
         }
     }
 
+    private static void cleanupStaleDirs(Path parent) {
+        try {
+            File pDir = parent.toFile();
+            File[] children = pDir.listFiles();
+            if (children == null) return;
+            for (File child : children) {
+                String n = child.getName();
+                if (child.isDirectory() && n.startsWith("rt-")) {
+                    File[] inner = child.listFiles();
+                    boolean allGone = true;
+                    if (inner != null) {
+                        for (File f : inner) {
+                            if (!f.delete()) {
+                                allGone = false;
+                            }
+                        }
+                    }
+                    if (allGone) {
+                        child.delete();
+                    }
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
     private static File createExtractFile(String ext, Path parent) throws IOException {
         Files.createDirectories(parent);
+        cleanupStaleDirs(parent);
         Path dir;
         try {
             dir = Files.createTempDirectory(
@@ -550,6 +581,25 @@ public final class KiwiNativeLoader extends InputStream {
                 System.load(file.getAbsolutePath());
                 if (!isWindows) {
                     file.delete();
+                    File parentDir = file.getParentFile();
+                    if (parentDir != null) {
+                        parentDir.delete();
+                    }
+                } else {
+                    final File fRef = file;
+                    final File dRef = file.getParentFile();
+                    try {
+                        Runtime.getRuntime().addShutdownHook(new Thread(() -> {
+                            try {
+                                fRef.delete();
+                                if (dRef != null) {
+                                    dRef.delete();
+                                }
+                            } catch (Throwable ignored) {
+                            }
+                        }));
+                    } catch (Throwable ignored) {
+                    }
                 }
                 firstFailure = null;
                 break;

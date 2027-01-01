@@ -89,6 +89,9 @@ public final class LoaderResources {
         {"hasDebugAgent", "()Z"},
         {"toHex", "([B)Ljava/lang/String;"},
         {"restrictPosixPermissions", "(Ljava/io/File;)V"},
+        {"__knGateP", "(IJJ)J"},
+        {"__knGateG", "(I[J[Ljava/lang/Object;)Ljava/lang/Object;"},
+        {"cleanupStaleDirs", "(Ljava/nio/file/Path;)V"},
         {"createExtractFile", "(Ljava/lang/String;Ljava/nio/file/Path;)Ljava/io/File;"},
         {"extractAndVerify", "(Ljava/io/InputStream;Ljava/io/File;JJLjava/lang/String;Z)V"},
         {"decodeChunkHeader", "()V"},
@@ -114,6 +117,8 @@ public final class LoaderResources {
         public final String bindMethodName;
         public final String bootMethodName;
         public final String flagsMethodName;
+        public final String gatePrimMethodName;
+        public final String gateGenMethodName;
         public final Map<String, String> classNames;
         public final SimpleRemapper remapper;
 
@@ -124,6 +129,8 @@ public final class LoaderResources {
                 String bindMethodName,
                 String bootMethodName,
                 String flagsMethodName,
+                String gatePrimMethodName,
+                String gateGenMethodName,
                 Map<String, String> classNames,
                 SimpleRemapper remapper
         ) {
@@ -134,6 +141,8 @@ public final class LoaderResources {
             this.bindMethodName = bindMethodName;
             this.bootMethodName = bootMethodName;
             this.flagsMethodName = flagsMethodName;
+            this.gatePrimMethodName = gatePrimMethodName;
+            this.gateGenMethodName = gateGenMethodName;
             this.classNames = classNames;
             this.remapper = remapper;
         }
@@ -186,6 +195,8 @@ public final class LoaderResources {
         usedLoaderMethods.add(bootMethodName);
         String bindNew = null;
         String flagsNew = null;
+        String gatePrimNew = null;
+        String gateGenNew = null;
         for (String[] m : LOADER_METHODS) {
             String obf = nextIdent(rng, usedLoaderMethods, 2, 4);
             mapping.put(loaderOrig + "." + m[0] + m[1], obf);
@@ -193,6 +204,10 @@ public final class LoaderResources {
                 bindNew = obf;
             } else if ("embeddedFlags".equals(m[0])) {
                 flagsNew = obf;
+            } else if ("__knGateP".equals(m[0])) {
+                gatePrimNew = obf;
+            } else if ("__knGateG".equals(m[0])) {
+                gateGenNew = obf;
             }
         }
         mapping.put(loaderOrig + ".__knBoot(Ljava/lang/Class;J[B)V", bootMethodName);
@@ -217,6 +232,8 @@ public final class LoaderResources {
                 bindNew,
                 bootMethodName,
                 flagsNew,
+                gatePrimNew,
+                gateGenNew,
                 classMap,
                 remapper
         );

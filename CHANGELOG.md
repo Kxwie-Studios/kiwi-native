@@ -1,5 +1,18 @@
 # Changelog
 
+## v2.4.0
+
+### Added
+- **Multiplexed native gateways (`ClassNativizer`, `Rewriter`, `KiwiNativeLoader`, `LoaderResources`)**: Replaced per-method `ACC_NATIVE` stubs on business classes with two renamed single-entry native gateways (`__knGateP` for primitive 2-arg calls and `__knGateG` for general calls) hosted on the relocated loader class. Dynamic `RegisterNatives` hooks now observe zero exposed business method names (`0` exposed natives across all five build modes).
+- **Windows `JNIEnv` vtable validation (`Rewriter`)**: Added `kn_check_jni_table` using `GetModuleHandleExA` to verify `JNIEnv` function pointers resolve inside the host JVM module before completing native registration.
+- **Automatic temp extraction cleanup (`KiwiNativeLoader`)**: Added `cleanupStaleDirs` on startup to reap stale `rt-*` temp directories and registered a Windows shutdown hook alongside immediate POSIX unlink so no leftover native libraries remain on disk after exit.
+
+### Changed
+- **Byte-budgeted multi-TU compilation and annotated `kiwi-llvm` scoping (`Rewriter`, `NativeCompiler`, `NativeVmTranslator`)**: Bin-packs `--llvm-plugin` translation units to 128 KiB per unit, passes `KIWI_LLVM_MODE=annotated` while omitting redundant `KN_OBF_ATTR` on encoded-domain VM leaf handlers, and applies `light` LLVM preset overrides to `kn_runtime.c` and large (`> 320 KiB` total / `> 192 KiB` per-unit) pre-obfuscated inputs. Shrinks the `Kiwi Guard -> Kiwi Native -> kiwi-llvm` 3-layer chain output to `1.14 MB` (`0/31` Z3 cracks, `0/11` SiMBA/Quad collapses, `0` leaks).
+
+### Fixed
+- **`StackWalker` translation guard and multi-TU class array linkage (`NativeMethodTranslator`, `Rewriter`)**: Guarded `StackWalker` call sites during native translation and hoisted `kn_cls_n` to file scope so pre-obfuscated `Kiwi Guard` classes with stack-frame probes chain cleanly into `Kiwi Native` + `kiwi-llvm`.
+
 ## v2.3.0
 
 ### Changed

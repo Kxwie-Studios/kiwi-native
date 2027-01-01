@@ -34,6 +34,7 @@ import org.objectweb.asm.ClassReader;
 import org.objectweb.asm.ClassVisitor;
 import org.objectweb.asm.MethodVisitor;
 import org.objectweb.asm.Opcodes;
+import org.objectweb.asm.Type;
 import org.tukaani.xz.ArrayCache;
 import org.tukaani.xz.FinishableOutputStream;
 import org.tukaani.xz.FinishableWrapperOutputStream;
@@ -89,6 +90,8 @@ public final class Rewriter {
     private static final class HandshakeParams {
         final String loaderInternalName;
         final String bootMethodName;
+        final String gatePrimMethodName;
+        final String gateGenMethodName;
         final long expectedRdataHash;
         final long expectedLoaderHash;
         final long bootToken;
@@ -100,17 +103,23 @@ public final class Rewriter {
         final long fmC1;
         final long fnTblSalt;
         final long clsTokSalt;
+        final long gwIdSalt;
 
         HandshakeParams(
                 String loaderInternalName,
                 String bootMethodName,
+                String gatePrimMethodName,
+                String gateGenMethodName,
                 long expectedRdataHash,
                 long expectedLoaderHash,
                 long bootToken,
+                long gwIdSalt,
                 NativeMetaPool meta
         ) {
             this.loaderInternalName = loaderInternalName;
             this.bootMethodName = bootMethodName;
+            this.gatePrimMethodName = gatePrimMethodName;
+            this.gateGenMethodName = gateGenMethodName;
             this.expectedRdataHash = expectedRdataHash;
             this.expectedLoaderHash = expectedLoaderHash;
             this.bootToken = bootToken;
@@ -123,6 +132,7 @@ public final class Rewriter {
             this.fmC0 = (meta.flowMask() & 0xFFFFFFFFL) ^ (meta.mix64(wMix ^ this.fmC1) & 0xFFFFFFFFL);
             this.fnTblSalt = meta.nextKey() | 1L;
             this.clsTokSalt = meta.nextKey() | 1L;
+            this.gwIdSalt = gwIdSalt;
         }
     }
 
@@ -187,13 +197,20 @@ public final class Rewriter {
         int totalMethods = 0;
         int vmMethods = 0;
         int hoistedArrays = 0;
+        long gwIdSalt = meta.nextKey() | 1L;
+        int gwIdMask = (int) meta.mix64(meta.runtimeXor() ^ gwIdSalt);
+        int[] nextGlobalSlot = new int[]{0};
 
         for (Map.Entry<String, byte[]> entry : rawJarEntries.entrySet()) {
             String name = entry.getKey();
             byte[] bytes = entry.getValue();
             if (name.endsWith(".class") && !name.startsWith("META-INF/versions/")) {
                 ClassNativizer.Result result = ClassNativizer.nativize(
-                        name, bytes, classIndex++, config, meta, loaderInternalName, namePlan.bindMethodName, vmCtx, externallyReferencedFields);
+                        name, bytes, classIndex++, config, meta,
+                        loaderInternalName, namePlan.bindMethodName,
+                        namePlan.gatePrimMethodName, namePlan.gateGenMethodName,
+                        nextGlobalSlot, gwIdMask,
+                        vmCtx, externallyReferencedFields);
                 if (result.nativized() && result.internalName != null && seenInternalNames.add(result.internalName)) {
                     entries.put(name, result.bytes);
                     Log.debug("Nativized <" + result.internalName + "> (" + result.registrations.size() + " method(s))");
@@ -245,7 +262,7 @@ public final class Rewriter {
         );
         long expectedLoaderHash = meta.hashBytesWithPool(preparedCore.loaderClassBytes);
 
-        RuntimeSlots slots = reserveRuntimeSlots(meta, units);
+        RuntimeSlots slots = reserveRuntimeSlots(meta, units, namePlan.gatePrimMethodName, namePlan.gateGenMethodName);
         meta.reserveInternalStrings();
         if (vmCtx.hasMethods()) {
             vmCtx.reserveRuntimeMeta();
@@ -254,9 +271,12 @@ public final class Rewriter {
         HandshakeParams handshake = new HandshakeParams(
                 loaderInternalName,
                 bootMethodName,
+                namePlan.gatePrimMethodName,
+                namePlan.gateGenMethodName,
                 expectedRdataHash,
                 expectedLoaderHash,
                 bootToken,
+                gwIdSalt,
                 meta
         );
 
@@ -364,18 +384,40 @@ public final class Rewriter {
             Options options,
             int totalMethods
     ) throws IOException {
-        if (units.size() <= 1 || totalMethods <= MULTI_TU_METHOD_THRESHOLD) {
+        boolean forceMultiTu = options != null && options.llvmPlugin() != null && !units.isEmpty();
+        if (!forceMultiTu && (units.size() <= 1 || totalMethods <= MULTI_TU_METHOD_THRESHOLD)) {
             String single = emitSingleTuSource(units, meta, vmCtx, slots, handshake, options);
             Path cFile = workDir.resolve("kiwi_native.c");
             Files.writeString(cFile, single, StandardCharsets.UTF_8);
             return List.of(cFile);
         }
 
-        int maxTUs = Math.min(Math.max(2, Runtime.getRuntime().availableProcessors()), units.size());
-        int perTu = (units.size() + maxTUs - 1) / maxTUs;
         List<int[]> tuRanges = new ArrayList<>();
-        for (int start = 0; start < units.size(); start += perTu) {
-            tuRanges.add(new int[]{start, Math.min(start + perTu, units.size())});
+        if (forceMultiTu) {
+            int maxBytesPerTu = 131072;
+            int start = 0;
+            long curBytes = 0L;
+            for (int u = 0; u < units.size(); u++) {
+                long uBytes = 0L;
+                for (ClassNativizer.Registration reg : units.get(u).registrations) {
+                    uBytes += reg.cSource.length();
+                }
+                if (u > start && (curBytes >= maxBytesPerTu || uBytes >= maxBytesPerTu)) {
+                    tuRanges.add(new int[]{start, u});
+                    start = u;
+                    curBytes = 0L;
+                }
+                curBytes += uBytes;
+            }
+            if (start < units.size()) {
+                tuRanges.add(new int[]{start, units.size()});
+            }
+        } else {
+            int maxTUs = Math.min(Math.max(1, Runtime.getRuntime().availableProcessors()), units.size());
+            int perTu = (units.size() + maxTUs - 1) / maxTUs;
+            for (int start = 0; start < units.size(); start += perTu) {
+                tuRanges.add(new int[]{start, Math.min(start + perTu, units.size())});
+            }
         }
 
         Path header = workDir.resolve("kn_runtime.h");
@@ -400,6 +442,7 @@ public final class Rewriter {
             for (int u = start; u < end; u++) {
                 for (ClassNativizer.Registration reg : units.get(u).registrations) {
                     sb.append(reg.cSource).append('\n');
+                    sb.append(emitGatewayAdapterC(reg));
                 }
             }
             sb.append("void kn_tu_init_").append(tu)
@@ -408,8 +451,8 @@ public final class Rewriter {
             String idxMulHex = Long.toHexString(meta.idxMul());
             for (int u = start; u < end; u++) {
                 for (ClassNativizer.Registration reg : units.get(u).registrations) {
-                    sb.append("    rel_table[").append(idx).append("] = (intptr_t)((kn_fn_addr((kn_generic_fn)")
-                            .append(reg.functionName).append(") - anchor) ^ (uintptr_t)kn_sm64(rt ^ (")
+                    sb.append("    rel_table[").append(idx).append("] = (intptr_t)((kn_fn_addr((kn_generic_fn)kn_gw_")
+                            .append(reg.globalSlot).append(") - anchor) ^ (uintptr_t)kn_sm64(rt ^ (")
                             .append(idx).append("ULL * 0x").append(idxMulHex).append("ULL) ^ salt));\n");
                     idx++;
                 }
@@ -437,7 +480,17 @@ public final class Rewriter {
         final int internMidSlot;
         final int internNameId;
         final int internDescId;
-        final List<int[]> regMetaIds;
+        final int longClsSlot;
+        final int longClsNameId;
+        final int longValMidSlot;
+        final int longValNameId;
+        final int longValDescId;
+        final int gatePrimNameId;
+        final int gatePrimDescId;
+        final int gateGenNameId;
+        final int gateGenDescId;
+        final int[] clsSlots;
+        final int[] clsNameIds;
 
         RuntimeSlots(
                 int boolArrSlot, int boolArrNameId,
@@ -446,7 +499,11 @@ public final class Rewriter {
                 int objSlot, int objNameId,
                 int strSlot, int strNameId,
                 int internMidSlot, int internNameId, int internDescId,
-                List<int[]> regMetaIds
+                int longClsSlot, int longClsNameId,
+                int longValMidSlot, int longValNameId, int longValDescId,
+                int gatePrimNameId, int gatePrimDescId,
+                int gateGenNameId, int gateGenDescId,
+                int[] clsSlots, int[] clsNameIds
         ) {
             this.boolArrSlot = boolArrSlot;
             this.boolArrNameId = boolArrNameId;
@@ -461,11 +518,23 @@ public final class Rewriter {
             this.internMidSlot = internMidSlot;
             this.internNameId = internNameId;
             this.internDescId = internDescId;
-            this.regMetaIds = regMetaIds;
+            this.longClsSlot = longClsSlot;
+            this.longClsNameId = longClsNameId;
+            this.longValMidSlot = longValMidSlot;
+            this.longValNameId = longValNameId;
+            this.longValDescId = longValDescId;
+            this.gatePrimNameId = gatePrimNameId;
+            this.gatePrimDescId = gatePrimDescId;
+            this.gateGenNameId = gateGenNameId;
+            this.gateGenDescId = gateGenDescId;
+            this.clsSlots = clsSlots;
+            this.clsNameIds = clsNameIds;
         }
     }
 
-    private static RuntimeSlots reserveRuntimeSlots(NativeMetaPool meta, List<ClassUnit> units) {
+    private static RuntimeSlots reserveRuntimeSlots(
+            NativeMetaPool meta, List<ClassUnit> units, String gatePrimName, String gateGenName
+    ) {
         int boolArrSlot = meta.classSlot("[Z");
         int boolArrNameId = meta.internString("[Z");
         int oomSlot = meta.classSlot("java/lang/OutOfMemoryError");
@@ -479,12 +548,21 @@ public final class Rewriter {
         int internMidSlot = meta.methodSlot("java/lang/String", "intern", "()Ljava/lang/String;", false);
         int internNameId = meta.internString("intern");
         int internDescId = meta.internString("()Ljava/lang/String;");
+        int longClsSlot = meta.classSlot("java/lang/Long");
+        int longClsNameId = meta.internString("java/lang/Long");
+        int longValMidSlot = meta.methodSlot("java/lang/Long", "valueOf", "(J)Ljava/lang/Long;", true);
+        int longValNameId = meta.internString("valueOf");
+        int longValDescId = meta.internString("(J)Ljava/lang/Long;");
+        int gatePrimNameId = meta.internString(gatePrimName);
+        int gatePrimDescId = meta.internString("(IJJ)J");
+        int gateGenNameId = meta.internString(gateGenName);
+        int gateGenDescId = meta.internString("(I[J[Ljava/lang/Object;)Ljava/lang/Object;");
 
-        List<int[]> regMetaIds = new ArrayList<>();
-        for (ClassUnit unit : units) {
-            for (ClassNativizer.Registration reg : unit.registrations) {
-                regMetaIds.add(new int[]{meta.internString(reg.name), meta.internString(reg.descriptor)});
-            }
+        int[] clsSlots = new int[units.size()];
+        int[] clsNameIds = new int[units.size()];
+        for (int i = 0; i < units.size(); i++) {
+            clsSlots[i] = meta.classSlot(units.get(i).internalName);
+            clsNameIds[i] = meta.internString(units.get(i).internalName);
         }
         return new RuntimeSlots(
                 boolArrSlot, boolArrNameId,
@@ -493,7 +571,11 @@ public final class Rewriter {
                 objSlot, objNameId,
                 strSlot, strNameId,
                 internMidSlot, internNameId, internDescId,
-                regMetaIds
+                longClsSlot, longClsNameId,
+                longValMidSlot, longValNameId, longValDescId,
+                gatePrimNameId, gatePrimDescId,
+                gateGenNameId, gateGenDescId,
+                clsSlots, clsNameIds
         );
     }
 
@@ -517,6 +599,7 @@ public final class Rewriter {
                 + "#include <string.h>\n"
                 + "#include <math.h>\n"
                 + "#include <limits.h>\n\n"
+                + "#if defined(__clang__) || defined(__GNUC__)\n#define KN_NOINLINE __attribute__((noinline))\n#elif defined(_MSC_VER)\n#define KN_NOINLINE __declspec(noinline)\n#else\n#define KN_NOINLINE\n#endif\n"
                 + "#define KN_ANTI_DEBUG " + (options != null && options.isAntiDebugEnabled() ? "1\n" : "0\n")
                 + (hasLlvm
                         ? "#if defined(__clang__)\n#define KN_OBF_ATTR __attribute__((annotate(\"kiwi_obf\")))\n#else\n#define KN_OBF_ATTR\n#endif\n\n"
@@ -562,6 +645,7 @@ public final class Rewriter {
                 .append("extern jint kn_baload(JNIEnv *env, jobject arr, jint idx);\n")
                 .append("extern void kn_bastore(JNIEnv *env, jobject arr, jint idx, jint val);\n")
                 .append("extern jstring kn_intern(JNIEnv *env, jstring s);\n")
+                .append("extern jobject kn_box_long(JNIEnv *env, jlong v);\n")
                 .append("extern jstring kn_str_dec(JNIEnv *env, const jchar *enc, jsize len, uint64_t key, int intern_str);\n")
                 .append("extern jobject kn_multianewarray_entry(JNIEnv *env, const char *desc, const jint *dims, int count);\n")
                 .append("extern void kn_compact_frame(JNIEnv *env, jvalue *locals, const uint8_t *lref, int lcount, jvalue *stk, uint64_t smask, int scount);\n");
@@ -654,6 +738,15 @@ public final class Rewriter {
                 .append("    if ((*env)->ExceptionCheck(env)) { (*env)->DeleteLocalRef(env, str); return NULL; }\n")
                 .append("    (*env)->DeleteLocalRef(env, str);\n")
                 .append("    return interned;\n")
+                .append("}\n")
+                .append(lk).append("jobject kn_box_long(JNIEnv *env, jlong v) {\n")
+                .append("    if ((*env)->ExceptionCheck(env)) return NULL;\n")
+                .append("    jclass lc = kn_cls(env, ").append(s.longClsSlot).append("u, ").append(s.longClsNameId).append("u);\n")
+                .append("    if (lc == NULL) return NULL;\n")
+                .append("    jmethodID lm = kn_mid(env, ").append(s.longValMidSlot).append("u, lc, ")
+                .append(s.longValNameId).append("u, ").append(s.longValDescId).append("u, 1);\n")
+                .append("    if (lm == NULL) return NULL;\n")
+                .append("    return (*env)->CallStaticObjectMethod(env, lc, lm, v);\n")
                 .append("}\n")
                 .append(lk).append("jstring kn_str_dec(JNIEnv *env, const jchar *enc, jsize len, uint64_t key, int intern_str) {\n")
                 .append("    jchar stack_buf[512];\n")
@@ -786,6 +879,114 @@ public final class Rewriter {
         return out.toString();
     }
 
+    private static String emitGatewayAdapterC(ClassNativizer.Registration reg) {
+        Type[] args = Type.getArgumentTypes(reg.descriptor);
+        Type ret = Type.getReturnType(reg.descriptor);
+        String retDesc = ret.getDescriptor();
+        StringBuilder sb = new StringBuilder(384);
+        if (reg.primGateway) {
+            sb.append("static jlong JNICALL kn_gw_").append(reg.globalSlot)
+                    .append("(JNIEnv *env, jclass ownerCls, jlong a0, jlong a1) {\n")
+                    .append("    (void)a0; (void)a1;\n");
+            StringBuilder call = new StringBuilder();
+            call.append(reg.functionName).append("(env, ownerCls");
+            for (int i = 0; i < args.length; i++) {
+                String av = (i == 0) ? "a0" : "a1";
+                char c = args[i].getDescriptor().charAt(0);
+                call.append(", ");
+                if (c == 'J') {
+                    call.append(av);
+                } else if (c == 'Z') {
+                    call.append("(jboolean)((uint32_t)").append(av).append(" & 1u)");
+                } else {
+                    call.append('(').append(CType.declare(args[i].getDescriptor())).append(")(jint)(uint32_t)").append(av);
+                }
+            }
+            call.append(')');
+            char rc = retDesc.charAt(0);
+            if (rc == 'V') {
+                sb.append("    ").append(call).append(";\n    return 0LL;\n");
+            } else if (rc == 'Z') {
+                sb.append("    return (jlong)(").append(call).append(" ? 1 : 0);\n");
+            } else {
+                sb.append("    return (jlong)").append(call).append(";\n");
+            }
+            sb.append("}\n\n");
+            return sb.toString();
+        }
+
+        sb.append("static jobject JNICALL kn_gw_").append(reg.globalSlot)
+                .append("(JNIEnv *env, jclass ownerCls, jlongArray prims, jobjectArray refs) {\n")
+                .append("    (void)ownerCls; (void)prims; (void)refs;\n")
+                .append("    if ((*env)->PushLocalFrame(env, 32) < 0) return NULL;\n");
+        int primCount = 0;
+        for (Type a : args) {
+            if (a.getSort() != Type.OBJECT && a.getSort() != Type.ARRAY) {
+                primCount++;
+            }
+        }
+        if (primCount > 0) {
+            sb.append("    jlong _p[").append(primCount).append("];\n")
+                    .append("    (*env)->GetLongArrayRegion(env, prims, 0, ").append(primCount).append(", _p);\n")
+                    .append("    if ((*env)->ExceptionCheck(env)) { (*env)->PopLocalFrame(env, NULL); return NULL; }\n");
+        }
+        int rIdx = 0;
+        if (!reg.isStatic) {
+            sb.append("    jobject _self = (*env)->GetObjectArrayElement(env, refs, 0);\n");
+            rIdx = 1;
+        }
+        int pIdx = 0;
+        StringBuilder call = new StringBuilder();
+        call.append(reg.functionName).append("(env, ").append(reg.isStatic ? "ownerCls" : "_self");
+        for (int i = 0; i < args.length; i++) {
+            String ad = args[i].getDescriptor();
+            int s = args[i].getSort();
+            call.append(", ");
+            if (s == Type.OBJECT || s == Type.ARRAY) {
+                sb.append("    jobject _r").append(i).append(" = (*env)->GetObjectArrayElement(env, refs, ").append(rIdx++).append(");\n");
+                call.append('(').append(CType.declare(ad)).append(")_r").append(i);
+            } else if (s == Type.LONG) {
+                call.append("_p[").append(pIdx++).append(']');
+            } else if (s == Type.FLOAT) {
+                call.append("kn_f((uint32_t)(uint64_t)_p[").append(pIdx++).append("])");
+            } else if (s == Type.DOUBLE) {
+                call.append("kn_d((uint64_t)_p[").append(pIdx++).append("])");
+            } else if (s == Type.BOOLEAN) {
+                call.append("(jboolean)((uint32_t)_p[").append(pIdx++).append("] & 1u)");
+            } else {
+                call.append('(').append(CType.declare(ad)).append(")(jint)(uint32_t)_p[").append(pIdx++).append(']');
+            }
+        }
+        call.append(')');
+
+        int rs = ret.getSort();
+        if (rs == Type.VOID) {
+            sb.append("    ").append(call).append(";\n")
+                    .append("    (*env)->PopLocalFrame(env, NULL);\n")
+                    .append("    return NULL;\n");
+        } else if (rs == Type.OBJECT || rs == Type.ARRAY) {
+            sb.append("    jobject _rv = (jobject)").append(call).append(";\n")
+                    .append("    if ((*env)->ExceptionCheck(env)) { (*env)->PopLocalFrame(env, NULL); return NULL; }\n")
+                    .append("    return (*env)->PopLocalFrame(env, _rv);\n");
+        } else {
+            sb.append("    ").append(CType.declare(retDesc)).append(" _rv = ").append(call).append(";\n")
+                    .append("    if ((*env)->ExceptionCheck(env)) { (*env)->PopLocalFrame(env, NULL); return NULL; }\n");
+            if (rs == Type.FLOAT) {
+                sb.append("    uint32_t _fb = 0u; memcpy(&_fb, &_rv, 4); jlong _lv = (jlong)(uint64_t)_fb;\n");
+            } else if (rs == Type.DOUBLE) {
+                sb.append("    uint64_t _db = 0ULL; memcpy(&_db, &_rv, 8); jlong _lv = (jlong)_db;\n");
+            } else if (rs == Type.BOOLEAN) {
+                sb.append("    jlong _lv = _rv ? 1LL : 0LL;\n");
+            } else {
+                sb.append("    jlong _lv = (jlong)_rv;\n");
+            }
+            sb.append("    jobject _bx = kn_box_long(env, _lv);\n")
+                    .append("    return (*env)->PopLocalFrame(env, _bx);\n");
+        }
+        sb.append("}\n\n");
+        return sb.toString();
+    }
+
     private static void emitBootstrapAndRegistry(
             StringBuilder out,
             NativeMetaPool meta,
@@ -795,52 +996,63 @@ public final class Rewriter {
             boolean singleTu,
             int tuCount
     ) {
-        int totalFns = s.regMetaIds.size();
+        int totalFns = 0;
+        for (ClassUnit unit : units) {
+            totalFns += unit.registrations.size();
+        }
         int clsCount = units.size();
 
         out.append("static void JNICALL kn_fn_anchor(void) { kn_rt_shares[0] ^= 0ULL; }\n")
+                .append("#define KN_TOTAL_FNS ").append(totalFns).append("u\n")
                 .append("static intptr_t kn_fn_rel[").append(Math.max(1, totalFns)).append("];\n")
-                .append("static const uint32_t kn_reg_nids[").append(Math.max(1, totalFns)).append("] = {");
+                .append("static const uint32_t kn_fn_cls[").append(Math.max(1, totalFns)).append("] = {");
         if (totalFns == 0) {
             out.append("0u");
         } else {
-            for (int i = 0; i < totalFns; i++) {
-                if (i > 0) out.append(',');
-                if (i % 16 == 0) out.append("\n    ");
-                out.append(s.regMetaIds.get(i)[0]).append('u');
+            int k = 0;
+            for (int c = 0; c < units.size(); c++) {
+                for (int j = 0; j < units.get(c).registrations.size(); j++) {
+                    if (k++ > 0) out.append(',');
+                    out.append(c).append('u');
+                }
             }
         }
-        out.append("\n};\n")
-                .append("static const uint32_t kn_reg_dids[").append(Math.max(1, totalFns)).append("] = {");
+        out.append("};\n")
+                .append("static const uint8_t kn_fn_prim[").append(Math.max(1, totalFns)).append("] = {");
         if (totalFns == 0) {
             out.append("0u");
         } else {
-            for (int i = 0; i < totalFns; i++) {
-                if (i > 0) out.append(',');
-                if (i % 16 == 0) out.append("\n    ");
-                out.append(s.regMetaIds.get(i)[1]).append('u');
+            int k = 0;
+            for (ClassUnit unit : units) {
+                for (ClassNativizer.Registration reg : unit.registrations) {
+                    if (k++ > 0) out.append(',');
+                    out.append(reg.primGateway ? "1u" : "0u");
+                }
             }
         }
-        out.append("\n};\n")
-                .append("typedef struct { uint64_t enc_token; uint32_t fn_start; uint32_t count; } KnClsEntry;\n")
+        out.append("};\n")
+                .append("static const uint32_t kn_gw_nids[2] = {").append(s.gatePrimNameId).append("u, ")
+                .append(s.gateGenNameId).append("u};\n")
+                .append("static const uint32_t kn_gw_dids[2] = {").append(s.gatePrimDescId).append("u, ")
+                .append(s.gateGenDescId).append("u};\n")
+                .append("typedef struct { uint64_t enc_token; uint32_t cls_slot; uint32_t cls_nid; } KnClsEntry;\n")
                 .append("#define KN_CLS_COUNT ").append(clsCount).append("u\n")
+                .append("static jclass kn_cls_refs[").append(Math.max(1, clsCount)).append("];\n")
                 .append("static const KnClsEntry kn_cls_tbl[").append(Math.max(1, clsCount)).append("] = {\n");
         if (clsCount == 0) {
             out.append("    {0ULL, 0u, 0u}\n");
         } else {
             long tokMask = meta.mix64(meta.runtimeXor() ^ hs.clsTokSalt);
-            int fnCursor = 0;
-            for (ClassUnit unit : units) {
-                long encTok = unit.bindToken ^ tokMask;
+            for (int c = 0; c < units.size(); c++) {
+                long encTok = units.get(c).bindToken ^ tokMask;
                 out.append("    {0x").append(Long.toHexString(encTok)).append("ULL, ")
-                        .append(fnCursor).append("u, ").append(unit.registrations.size()).append("u},\n");
-                fnCursor += unit.registrations.size();
+                        .append(s.clsSlots[c]).append("u, ").append(s.clsNameIds[c]).append("u},\n");
             }
         }
         out.append("};\n\n");
 
         String idxMulHex = Long.toHexString(meta.idxMul());
-        out.append("static void kn_fn_init(uint64_t rt) {\n")
+        out.append("static KN_NOINLINE void kn_fn_init(uint64_t rt) {\n")
                 .append("    uintptr_t anchor = kn_fn_addr((kn_generic_fn)kn_fn_anchor);\n")
                 .append("    const uint64_t salt = 0x").append(Long.toHexString(hs.fnTblSalt)).append("ULL;\n")
                 .append("    (void)anchor; (void)rt; (void)salt;\n");
@@ -848,8 +1060,8 @@ public final class Rewriter {
             int idx = 0;
             for (ClassUnit unit : units) {
                 for (ClassNativizer.Registration reg : unit.registrations) {
-                    out.append("    kn_fn_rel[").append(idx).append("] = (intptr_t)((kn_fn_addr((kn_generic_fn)")
-                            .append(reg.functionName).append(") - anchor) ^ (uintptr_t)kn_sm64(rt ^ (")
+                    out.append("    kn_fn_rel[").append(idx).append("] = (intptr_t)((kn_fn_addr((kn_generic_fn)kn_gw_")
+                            .append(reg.globalSlot).append(") - anchor) ^ (uintptr_t)kn_sm64(rt ^ (")
                             .append(idx).append("ULL * 0x").append(idxMulHex).append("ULL) ^ salt));\n");
                     idx++;
                 }
@@ -860,6 +1072,65 @@ public final class Rewriter {
             }
         }
         out.append("}\n\n");
+
+        out.append("static uint32_t kn_check_jni_table(JNIEnv *env) {\n")
+                .append("#if KN_ANTI_DEBUG && defined(_WIN32)\n")
+                .append("    if (env == NULL || *env == NULL) return 0x80u;\n")
+                .append("    HMODULE m0 = NULL, m1 = NULL, m2 = NULL;\n")
+                .append("    if (!GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, (LPCSTR)(uintptr_t)(*env)->RegisterNatives, &m0)) return 0x80u;\n")
+                .append("    if (!GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, (LPCSTR)(uintptr_t)(*env)->FindClass, &m1)) return 0x80u;\n")
+                .append("    if (!GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, (LPCSTR)(uintptr_t)(*env)->GetMethodID, &m2)) return 0x80u;\n")
+                .append("    if (m0 == NULL || m0 != m1 || m0 != m2) return 0x80u;\n")
+                .append("#else\n")
+                .append("    (void)env;\n")
+                .append("#endif\n")
+                .append("    return 0u;\n")
+                .append("}\n\n");
+
+        out.append("typedef jlong (JNICALL *kn_gwp_fn)(JNIEnv *, jclass, jlong, jlong);\n")
+                .append("typedef jobject (JNICALL *kn_gwg_fn)(JNIEnv *, jclass, jlongArray, jobjectArray);\n")
+                .append("static jlong JNICALL kn_gate_prim(JNIEnv *env, jclass loaderCls, jint encSlot, jlong a0, jlong a1) {\n")
+                .append("    (void)loaderCls;\n")
+                .append("    uint64_t rt = kn_rt_load();\n")
+                .append("    uint32_t idx = (uint32_t)encSlot ^ (uint32_t)kn_sm64(rt ^ 0x")
+                .append(Long.toHexString(hs.gwIdSalt)).append("ULL);\n")
+                .append("    if (idx >= KN_TOTAL_FNS || kn_fn_prim[idx] != 1u) {\n")
+                .append("        if (!(*env)->ExceptionCheck(env)) kn_throw_id(env, ")
+                .append(meta.uleSlot()).append("u, ").append(meta.uleNameId()).append("u, ")
+                .append(meta.regFailMsgId()).append("u);\n")
+                .append("        return 0LL;\n")
+                .append("    }\n")
+                .append("    uint32_t ci = kn_fn_cls[idx];\n")
+                .append("    jclass ownerCls = kn_cls_refs[ci];\n")
+                .append("    if (ownerCls == NULL) ownerCls = kn_cls(env, kn_cls_tbl[ci].cls_slot, kn_cls_tbl[ci].cls_nid);\n")
+                .append("    uintptr_t anchor = kn_fn_addr((kn_generic_fn)kn_fn_anchor);\n")
+                .append("    uintptr_t mask = (uintptr_t)kn_sm64(rt ^ ((uint64_t)idx * 0x").append(idxMulHex)
+                .append("ULL) ^ 0x").append(Long.toHexString(hs.fnTblSalt)).append("ULL);\n")
+                .append("    uintptr_t faddr = anchor + (((uintptr_t)kn_fn_rel[idx]) ^ mask);\n")
+                .append("    kn_gwp_fn fn = (kn_gwp_fn)kn_addr_ptr(faddr);\n")
+                .append("    return fn(env, ownerCls, a0, a1);\n")
+                .append("}\n\n")
+                .append("static jobject JNICALL kn_gate_gen(JNIEnv *env, jclass loaderCls, jint encSlot, jlongArray prims, jobjectArray refs) {\n")
+                .append("    (void)loaderCls;\n")
+                .append("    uint64_t rt = kn_rt_load();\n")
+                .append("    uint32_t idx = (uint32_t)encSlot ^ (uint32_t)kn_sm64(rt ^ 0x")
+                .append(Long.toHexString(hs.gwIdSalt)).append("ULL);\n")
+                .append("    if (idx >= KN_TOTAL_FNS || kn_fn_prim[idx] != 0u) {\n")
+                .append("        if (!(*env)->ExceptionCheck(env)) kn_throw_id(env, ")
+                .append(meta.uleSlot()).append("u, ").append(meta.uleNameId()).append("u, ")
+                .append(meta.regFailMsgId()).append("u);\n")
+                .append("        return NULL;\n")
+                .append("    }\n")
+                .append("    uint32_t ci = kn_fn_cls[idx];\n")
+                .append("    jclass ownerCls = kn_cls_refs[ci];\n")
+                .append("    if (ownerCls == NULL) ownerCls = kn_cls(env, kn_cls_tbl[ci].cls_slot, kn_cls_tbl[ci].cls_nid);\n")
+                .append("    uintptr_t anchor = kn_fn_addr((kn_generic_fn)kn_fn_anchor);\n")
+                .append("    uintptr_t mask = (uintptr_t)kn_sm64(rt ^ ((uint64_t)idx * 0x").append(idxMulHex)
+                .append("ULL) ^ 0x").append(Long.toHexString(hs.fnTblSalt)).append("ULL);\n")
+                .append("    uintptr_t faddr = anchor + (((uintptr_t)kn_fn_rel[idx]) ^ mask);\n")
+                .append("    kn_gwg_fn fn = (kn_gwg_fn)kn_addr_ptr(faddr);\n")
+                .append("    return fn(env, ownerCls, prims, refs);\n")
+                .append("}\n\n");
 
         out.append("static uint64_t kn_rdata_hash(void) {\n")
                 .append("    uint64_t h = 0x").append(Long.toHexString(meta.rdataInit())).append("ULL;\n")
@@ -907,8 +1178,9 @@ public final class Rewriter {
                 .append("    return kn_sm64(x + (rh ^ lh));\n")
                 .append("}\n")
                 .append("static volatile uint64_t kn_stage1_rdata = 0ULL;\n")
-                .append("static volatile uint32_t kn_stage1_dbg = 0u;\n\n")
-                .append("static int kn_reg_batch(JNIEnv *env, jclass clazz, const uint32_t *name_ids, const uint32_t *desc_ids, void *const *fns, int count) {\n")
+                .append("static volatile uint32_t kn_stage1_dbg = 0u;\n")
+                .append("static volatile uint32_t kn_cls_n = KN_CLS_COUNT;\n\n")
+                .append("static KN_NOINLINE int kn_reg_batch(JNIEnv *env, jclass clazz, const uint32_t *name_ids, const uint32_t *desc_ids, void *const *fns, int count) {\n")
                 .append("    if (count <= 0) return 1;\n")
                 .append("    JNINativeMethod *ms = (JNINativeMethod *)calloc((size_t)count, sizeof(JNINativeMethod));\n")
                 .append("    size_t *nlens = (size_t *)calloc((size_t)count, sizeof(size_t));\n")
@@ -940,13 +1212,18 @@ public final class Rewriter {
                 .append("    (void)reserved;\n")
                 .append("    JNIEnv *env = NULL;\n")
                 .append("    if (vm != NULL && (*vm)->GetEnv(vm, (void **)&env, JNI_VERSION_1_8) == JNI_OK) {\n")
+                .append("        for (uint32_t c = 0; c < KN_CLS_COUNT; c++) {\n")
+                .append("            if (kn_cls_refs[c] != NULL) {\n")
+                .append("                (*env)->DeleteGlobalRef(env, kn_cls_refs[c]);\n")
+                .append("                kn_cls_refs[c] = NULL;\n")
+                .append("            }\n")
+                .append("        }\n")
                 .append("        kn_meta_unload(env);\n")
                 .append("    }\n")
                 .append("}\n\n")
                 .append("JNIEXPORT void JNICALL ")
                 .append(CType.loaderSymbol(hs.loaderInternalName, hs.bootMethodName))
                 .append("(JNIEnv *env, jclass loaderCls, jclass targetCls, jlong token, jbyteArray selfImg) {\n")
-                .append("    (void)loaderCls;\n")
                 .append("    if (targetCls == NULL) {\n")
                 .append("        uint64_t rh = kn_u64_load(&kn_stage1_rdata);\n")
                 .append("        uint64_t lh = kn_hash_jbytes(env, selfImg);\n")
@@ -964,7 +1241,14 @@ public final class Rewriter {
                 .append("        }\n")
                 .append("        kn_fn_init(rt);\n")
                 .append("        kn_vm_init(rt);\n")
-                .append("        uint32_t dbg = kn_stage1_dbg | kn_probe_full();\n")
+                .append("        void *gw_fns[2] = { kn_addr_ptr(kn_fn_addr((kn_generic_fn)kn_gate_prim)), kn_addr_ptr(kn_fn_addr((kn_generic_fn)kn_gate_gen)) };\n")
+                .append("        int gw_ok = kn_reg_batch(env, loaderCls, kn_gw_nids, kn_gw_dids, gw_fns, 2);\n")
+                .append("        if (!gw_ok && !(*env)->ExceptionCheck(env)) {\n")
+                .append("            kn_throw_id(env, ").append(meta.uleSlot()).append("u, ")
+                .append(meta.uleNameId()).append("u, ").append(meta.regFailMsgId()).append("u);\n")
+                .append("            return;\n")
+                .append("        }\n")
+                .append("        uint32_t dbg = kn_stage1_dbg | kn_probe_full() | kn_check_jni_table(env);\n")
                 .append("        if (dbg != 0u) kn_poison_apply(dbg);\n")
                 .append("        return;\n")
                 .append("    }\n")
@@ -972,30 +1256,11 @@ public final class Rewriter {
                 .append("    uint64_t rt = kn_rt_load();\n")
                 .append("    uint64_t expect = (uint64_t)token ^ kn_sm64(rt ^ 0x")
                 .append(Long.toHexString(hs.clsTokSalt)).append("ULL);\n")
-                .append("    for (uint32_t c = 0; c < KN_CLS_COUNT; c++) {\n")
+                .append("    uint32_t cls_n = kn_cls_n;\n")
+                .append("    for (uint32_t c = 0; c < cls_n; c++) {\n")
                 .append("        if (kn_cls_tbl[c].enc_token == expect) {\n")
-                .append("            uint32_t cnt = kn_cls_tbl[c].count;\n")
-                .append("            uint32_t st = kn_cls_tbl[c].fn_start;\n")
-                .append("            void **fns = (void **)calloc((size_t)(cnt > 0u ? cnt : 1u), sizeof(void *));\n")
-                .append("            if (fns == NULL) return;\n")
-                .append("            uintptr_t anchor = kn_fn_addr((kn_generic_fn)kn_fn_anchor);\n")
-                .append("            const uint64_t salt = 0x").append(Long.toHexString(hs.fnTblSalt)).append("ULL;\n")
-                .append("            size_t n = (size_t)cnt;\n")
-                .append("            size_t base = (size_t)st;\n")
-                .append("#if defined(__clang__)\n")
-                .append("#pragma clang loop vectorize(disable) unroll(disable)\n")
-                .append("#endif\n")
-                .append("            for (size_t i = 0; i < n; i++) {\n")
-                .append("                size_t fidx = base + i;\n")
-                .append("                uintptr_t mask = (uintptr_t)kn_sm64(rt ^ ((uint64_t)fidx * 0x").append(idxMulHex).append("ULL) ^ salt);\n")
-                .append("                uintptr_t faddr = anchor + (((uintptr_t)kn_fn_rel[fidx]) ^ mask);\n")
-                .append("                fns[i] = kn_addr_ptr(faddr);\n")
-                .append("            }\n")
-                .append("            int ok = kn_reg_batch(env, targetCls, kn_reg_nids + st, kn_reg_dids + st, fns, (int)cnt);\n")
-                .append("            free(fns);\n")
-                .append("            if (!ok && !(*env)->ExceptionCheck(env)) {\n")
-                .append("                kn_throw_id(env, ").append(meta.uleSlot()).append("u, ")
-                .append(meta.uleNameId()).append("u, ").append(meta.regFailMsgId()).append("u);\n")
+                .append("            if (kn_cls_refs[c] == NULL) {\n")
+                .append("                kn_cls_refs[c] = (jclass)(*env)->NewGlobalRef(env, targetCls);\n")
                 .append("            }\n")
                 .append("            return;\n")
                 .append("        }\n")
@@ -1021,6 +1286,7 @@ public final class Rewriter {
         for (ClassUnit unit : units) {
             for (ClassNativizer.Registration reg : unit.registrations) {
                 out.append(reg.cSource).append('\n');
+                out.append(emitGatewayAdapterC(reg));
             }
         }
         emitBootstrapAndRegistry(out, meta, slots, units, hs, true, 1);
@@ -1030,14 +1296,17 @@ public final class Rewriter {
     public static String emitSource(
             List<ClassUnit> units, NativeMetaPool meta, String bootMethodName, Options options
     ) {
-        RuntimeSlots slots = reserveRuntimeSlots(meta, units);
+        RuntimeSlots slots = reserveRuntimeSlots(meta, units, "__knGateP", "__knGateG");
         meta.reserveInternalStrings();
         long rdataHash = meta.computeRdataHash(null);
         HandshakeParams hs = new HandshakeParams(
                 "dev/kxwie/studios/kiwinative/loader/KiwiNativeLoader",
                 bootMethodName,
+                "__knGateP",
+                "__knGateG",
                 rdataHash,
                 0x1122334455667788L,
+                meta.nextKey() | 1L,
                 meta.nextKey() | 1L,
                 meta
         );

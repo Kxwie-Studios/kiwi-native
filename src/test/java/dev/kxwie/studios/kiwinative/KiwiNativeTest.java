@@ -993,8 +993,14 @@ class KiwiNativeTest {
                                 || "booleanAndByteArrays".equals(mn.name)
                                 || "stringConcatIndy".equals(mn.name)
                                 || "multiDimArrays".equals(mn.name)) {
-                            assertTrue((mn.access & Opcodes.ACC_NATIVE) != 0, mn.name + " should be native");
-                            assertEquals(0, mn.instructions.size(), mn.name + " should have empty bytecode");
+                            assertEquals(0, mn.access & Opcodes.ACC_NATIVE, mn.name + " should route via multiplexed gateway, not ACC_NATIVE");
+                            boolean delegatesToLoader = false;
+                            for (AbstractInsnNode insn : mn.instructions) {
+                                if (insn instanceof MethodInsnNode call && loaderInternal.equals(call.owner)) {
+                                    delegatesToLoader = true;
+                                }
+                            }
+                            assertTrue(delegatesToLoader, mn.name + " must delegate through relocated loader gateway");
                             nativeMethods++;
                         }
                     }

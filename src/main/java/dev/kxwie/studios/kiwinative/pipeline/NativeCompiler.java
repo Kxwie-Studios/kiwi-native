@@ -203,6 +203,13 @@ public final class NativeCompiler {
         int threads = Math.min(cFiles.size(), Math.max(1, Runtime.getRuntime().availableProcessors()));
         ExecutorService pool = Executors.newFixedThreadPool(threads);
         try {
+            long totalUserBytes = 0L;
+            for (Path src : cFiles) {
+                if (!"kn_runtime.c".equals(src.getFileName().toString())) {
+                    totalUserBytes += Files.size(src);
+                }
+            }
+            boolean isLargeProject = totalUserBytes > 327680L;
             List<Path> objs = new ArrayList<>(cFiles.size());
             List<Future<?>> futures = new ArrayList<>(cFiles.size());
             for (int i = 0; i < cFiles.size(); i++) {
@@ -210,8 +217,11 @@ public final class NativeCompiler {
                 Path obj = objDir.resolve("tu_" + i + ".o");
                 objs.add(obj);
                 List<String> cmd = buildCompileObjCommand(src, obj, target, options, includes);
+                boolean isRuntime = "kn_runtime.c".equals(src.getFileName().toString());
+                boolean isLargeUnit = !isRuntime && (isLargeProject || Files.size(src) > 196608L);
+                String presetOverride = (isRuntime || isLargeUnit) ? "light" : null;
                 futures.add(pool.submit(() -> {
-                    runCommand(cmd, workDir, target, options);
+                    runCommand(cmd, workDir, target, options, presetOverride);
                     return null;
                 }));
             }
@@ -266,13 +276,21 @@ public final class NativeCompiler {
 
     private void runCommand(List<String> command, Path workDir, Platform target, Options options)
             throws IOException, InterruptedException {
+        runCommand(command, workDir, target, options, null);
+    }
+
+    private void runCommand(
+            List<String> command, Path workDir, Platform target, Options options, String presetOverride
+    ) throws IOException, InterruptedException {
         ProcessBuilder pb = new ProcessBuilder(command)
                 .directory(workDir.toFile())
                 .redirectErrorStream(true);
         if (options != null && options.llvmPlugin() != null) {
             Map<String, String> env = pb.environment();
-            if (options.llvmPreset() != null) {
-                env.put("KIWI_LLVM_PRESET", options.llvmPreset());
+            env.put("KIWI_LLVM_MODE", "annotated");
+            String effectivePreset = presetOverride != null ? presetOverride : options.llvmPreset();
+            if (effectivePreset != null) {
+                env.put("KIWI_LLVM_PRESET", effectivePreset);
             }
             if (options.llvmPasses() != null) {
                 env.put("KIWI_LLVM_PASSES", options.llvmPasses());

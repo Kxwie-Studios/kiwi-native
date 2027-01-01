@@ -115,6 +115,12 @@ public final class NativeMethodTranslator {
             if (opcode < 0) {
                 continue;
             }
+            if (node instanceof MethodInsnNode mi) {
+                if ("java/lang/StackWalker".equals(mi.owner)
+                        || "java/lang/StackWalker$StackFrame".equals(mi.owner)) {
+                    return false;
+                }
+            }
             switch (opcode) {
                 case Opcodes.JSR:
                 case Opcodes.RET:
